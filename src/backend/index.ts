@@ -1,7 +1,8 @@
-import type { ChatForkedPayloadDTO, SpindleAPI } from 'lumiverse-spindle-types';
+import type { SpindleAPI } from 'lumiverse-spindle-types';
 import type {
   BackendToFrontendMessage,
   FrontendToBackendMessage,
+  TagManagerSnapshot,
 } from '../shared/protocol.js';
 import { TagStoreService } from './tag-store.js';
 
@@ -33,7 +34,7 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
 
   const replyAction = (
     requestId: string,
-    snapshot: import('../shared/protocol.js').TagManagerSnapshot,
+    snapshot: TagManagerSnapshot,
     message?: string,
     userId?: string,
     frontendSessionId?: string,
@@ -62,11 +63,8 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
     }
   };
 
-  const scheduleRefresh = (
-    userId: string | undefined,
-    kind: 'characters' | 'chats' | 'all',
-  ): void => {
-    store.invalidateCache(userId, kind);
+  const scheduleRefresh = (userId: string | undefined): void => {
+    store.invalidateCache(userId);
     const key = userId ?? '__default__';
     const existing = refreshTimers.get(key);
     if (existing) {
@@ -176,7 +174,7 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
             replyAction(
               requestId,
               snapshot,
-              `Updated ${payload.targets.length} item(s).`,
+              `Updated ${payload.targets.length} character(s).`,
               userId,
               frontendSessionId,
             );
@@ -202,7 +200,6 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
             const parts: string[] = [];
             if (res.removedUnused > 0) parts.push(`${res.removedUnused} unused`);
             if (res.mergedDuplicates > 0) parts.push(`${res.mergedDuplicates} duplicate(s) merged`);
-            if (res.prunedChats > 0) parts.push(`${res.prunedChats} orphaned chat(s) pruned`);
             replyAction(
               requestId,
               res.snapshot,
@@ -215,19 +212,6 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
           case 'ltm:update_settings': {
             const snapshot = await store.updateSettings(payload.settings, userId);
             replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
-            break;
-          }
-          case 'ltm:open_quick_tag': {
-            sendReply(
-              {
-                type: 'ltm:ui_command',
-                command: 'open_quick_tag',
-                chatId: payload.chatId ?? null,
-                characterId: payload.characterId ?? null,
-              },
-              userId,
-              frontendSessionId,
-            );
             break;
           }
         }
@@ -249,7 +233,7 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
 
   disposers.push(
     spindle.permissions.onChanged(() => {
-      scheduleRefresh(undefined, 'all');
+      scheduleRefresh(undefined);
     }),
   );
 
@@ -258,54 +242,25 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
       if (store.isSelfCharacterEventSuppressed(userId)) {
         return;
       }
-      scheduleRefresh(userId, 'characters');
+      scheduleRefresh(userId);
     }),
   );
   disposers.push(
     spindle.on('CHARACTER_DELETED', (_payload, userId) => {
-      scheduleRefresh(userId, 'characters');
+      scheduleRefresh(userId);
     }),
   );
   disposers.push(
     spindle.on('CHARACTER_DUPLICATED', (_payload, userId) => {
-      scheduleRefresh(userId, 'characters');
-    }),
-  );
-  disposers.push(
-    spindle.on('CHAT_CHANGED', (payload, userId) => {
-      const changed = isRecord(payload) && Array.isArray(payload.changedFields)
-        ? payload.changedFields
-        : null;
-      if (!changed || changed.includes('name')) {
-        scheduleRefresh(userId, 'chats');
-      }
-    }),
-  );
-  disposers.push(
-    spindle.on('CHAT_FORKED', async (payload: ChatForkedPayloadDTO, userId) => {
-      try {
-        store.invalidateCache(userId, 'chats');
-        const snapshot = await store.inheritChatTagsOnFork(
-          payload.sourceChatId,
-          payload.forkedChatId,
-          userId,
-        );
-        if (snapshot) {
-          sendReply({ type: 'ltm:snapshot', snapshot }, userId);
-        }
-      } catch (error) {
-        spindle.log.warn(
-          `Tag Manager fork inheritance failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+      scheduleRefresh(userId);
     }),
   );
   disposers.push(
     spindle.on('USER_LOGGED_OUT', (payload) => {
       if (isRecord(payload) && typeof payload.userId === 'string') {
-        store.invalidateCache(payload.userId, 'all');
+        store.invalidateCache(payload.userId);
       } else {
-        store.invalidateCache(undefined, 'all');
+        store.invalidateCache(undefined);
       }
     }),
   );
@@ -315,8 +270,8 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
       {
         id: 'open-tag-manager',
         label: 'Open Tag Manager',
-        description: 'Browse, filter, and organize character and chat tags',
-        keywords: ['tags', 'filter', 'organize', 'characters', 'chats'],
+        description: 'Browse, filter, and organize character tags',
+        keywords: ['tags', 'filter', 'organize', 'characters'],
         scope: 'global',
       },
       {
@@ -327,10 +282,10 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
         scope: 'global',
       },
       {
-        id: 'quick-tag-active-chat',
-        label: 'Quick-Tag Current Chat & Character',
-        description: 'Add or remove tags on the active chat and character',
-        keywords: ['tag', 'quick', 'chat', 'character'],
+        id: 'quick-tag-active-character',
+        label: 'Quick-Tag Active Character',
+        description: 'Add or remove tags on the active character',
+        keywords: ['tag', 'quick', 'character'],
         scope: 'chat',
       },
     ]);
@@ -355,12 +310,11 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
             userId,
             frontendSessionId,
           );
-        } else if (commandId === 'quick-tag-active-chat') {
+        } else if (commandId === 'quick-tag-active-character') {
           sendReply(
             {
               type: 'ltm:ui_command',
               command: 'open_quick_tag',
-              chatId: context.chatId ?? null,
               characterId: context.characterId ?? null,
             },
             userId,
@@ -371,6 +325,8 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
     );
   }
 
+  // Signal to any connected frontend tabs that backend handlers are live
+  sendReply({ type: 'ltm:backend_ready' });
   spindle.log.info('Tag Manager backend initialized.');
 
   return () => {

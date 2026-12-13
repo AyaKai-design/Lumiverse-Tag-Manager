@@ -12,7 +12,8 @@ import { createQuickTagModalController } from './quick-tag-modal.js';
 import { TAG_MANAGER_CSS } from './styles.js';
 import { TagManagerPanelView } from './tag-manager-panel.js';
 
-const REQUEST_TIMEOUT_MS = 90_000;
+const REQUEST_TIMEOUT_MS = 120_000;
+const STARTUP_RETRY_DELAY_MS = 3_500;
 
 type PendingRequest = {
   resolve: (msg: BackendToFrontendMessage) => void;
@@ -43,8 +44,14 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
   let latestSnapshot: TagManagerSnapshot | null = null;
   let latestRevision = 0;
   let inFlightSnapshotPromise: Promise<void> | null = null;
+  let startupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let backendReadySeen = false;
 
   disposers.add(() => {
+    if (startupRetryTimer) {
+      clearTimeout(startupRetryTimer);
+      startupRetryTimer = null;
+    }
     for (const req of pending.values()) {
       clearTimeout(req.timer);
       req.reject(new Error('Tag Manager unloaded.'));
@@ -59,17 +66,17 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
     title: 'Tag Manager',
     shortName: 'Tags',
     headerTitle: 'Tag Manager',
-    description: 'Organize characters and chats with colored tags, filters, and bulk tools.',
-    keywords: ['tags', 'organize', 'filter', 'characters', 'chats', 'bulk', 'cleanup'],
+    description: 'Organize characters with colored tags, ordered categories, and bulk tools.',
+    keywords: ['tags', 'organize', 'filter', 'characters', 'categories', 'bulk'],
     iconSvg: TAG_ICON_SVG,
     guide: {
       title: 'Tag Manager Guide',
       markdown: [
         '### Tag Manager',
-        '- **Browse & Filter:** Filter characters and chats by tag (`Any`, `All`, or `Untagged`) and search by name.',
-        '- **Bulk Actions:** Select multiple items to add, remove, or replace tags in one operation.',
-        '- **Manage Tags:** Create colored tags, edit descriptions, merge duplicates, and clean up unused tags or deleted chat links.',
-        '- **Quick Tag:** Use the `Tags` pill in the chat header, the `Tags` tab in the Character Editor, or the Command Palette.',
+        '- **Browse & Filter:** Filter characters by tag (`Any`, `All`, or `Untagged`) and search by name.',
+        '- **Categories & Card Order:** Sort tags into ordered categories with custom divider symbols. Character cards automatically sync in category order.',
+        '- **Bulk Actions:** Select multiple characters to add, remove, or replace tags in one operation.',
+        '- **Quick Tag:** Use **Character Tags** in the chat input Extras menu, the `Tags` tab in the Character Editor, or the Command Palette.',
       ].join('\n'),
     },
   });
@@ -110,6 +117,10 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
     if (!force && snapshot.revision < latestRevision) {
       return;
     }
+    if (startupRetryTimer) {
+      clearTimeout(startupRetryTimer);
+      startupRetryTimer = null;
+    }
     latestRevision = snapshot.revision;
     latestSnapshot = snapshot;
     if (clearStatus) {
@@ -124,13 +135,13 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
 
   const updateTabBadge = (): void => {
     if (disposers.isDisposed) return;
-    const { chatId } = ctx.getActiveChat();
-    if (!chatId || !latestSnapshot) {
+    const { characterId } = ctx.getActiveChat();
+    if (!characterId || !latestSnapshot) {
       drawerTab.setBadge(null);
       return;
     }
-    const chat = latestSnapshot.chats.find((c) => c.id === chatId);
-    const count = chat?.tagIds.length ?? 0;
+    const char = latestSnapshot.characters.find((c) => c.id === characterId);
+    const count = char?.tagIds.length ?? 0;
     drawerTab.setBadge(count > 0 ? String(count) : null);
   };
 
@@ -230,9 +241,9 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
     if (missing.length === 0) return;
     try {
       await ctx.permissions.request(missing, {
-        reason: 'Tag Manager needs access to list and update tags on your characters and chats.',
+        reason: 'Tag Manager needs access to list and update tags on your characters.',
       });
-      await runAction((requestId) => ({ type: 'ltm:get_snapshot', requestId }));
+      await fetchSnapshot(true);
     } catch (error) {
       if (!disposers.isDisposed) {
         panel.setStatus(
@@ -330,13 +341,11 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
   });
   disposers.add(() => quickModal.close());
 
-  const openQuickTag = (overrideChatId?: string | null, overrideCharacterId?: string | null) => {
+  const openQuickTag = (overrideCharacterId?: string | null) => {
     const active = ctx.getActiveChat();
-    const chatId = overrideChatId !== undefined ? overrideChatId : active.chatId;
     const characterId =
       overrideCharacterId !== undefined ? overrideCharacterId : active.characterId;
     quickModal.open({
-      chatId,
       characterId,
       getSnapshot: () => latestSnapshot,
     });
@@ -354,6 +363,15 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
   disposers.add(
     ctx.onBackendMessage((payload) => {
       if (disposers.isDisposed || !isBackendMessage(payload)) return;
+
+      if (payload.type === 'ltm:backend_ready') {
+        backendReadySeen = true;
+        if (!latestSnapshot) {
+          inFlightSnapshotPromise = null;
+          void fetchSnapshot(false);
+        }
+        return;
+      }
 
       if ('requestId' in payload && payload.requestId) {
         const req = pending.get(payload.requestId);
@@ -375,7 +393,7 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
         } else if (payload.command === 'open_category_manager') {
           categoryModal.open(latestSnapshot);
         } else if (payload.command === 'open_quick_tag') {
-          openQuickTag(payload.chatId, payload.characterId);
+          openQuickTag(payload.characterId);
         }
       }
     }),
@@ -393,14 +411,9 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
     ctx.events.on('CHAT_SWITCHED', () => {
       inlineControls.refreshActiveContext();
       updateTabBadge();
-      const { chatId, characterId } = ctx.getActiveChat();
-      if (latestSnapshot) {
-        const missingChat = chatId && !latestSnapshot.chats.some((c) => c.id === chatId);
-        const missingChar =
-          characterId && !latestSnapshot.characters.some((c) => c.id === characterId);
-        if (missingChat || missingChar) {
-          void fetchSnapshot(true);
-        }
+      const { characterId } = ctx.getActiveChat();
+      if (latestSnapshot && characterId && !latestSnapshot.characters.some((c) => c.id === characterId)) {
+        void fetchSnapshot(true);
       }
     }),
   );
@@ -441,8 +454,15 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
     ctx.onTeardown(teardown);
   }
 
-  // Kick off initial state fetch
+  // Kick off initial state fetch and retry once if backend had not initialized yet
   void fetchSnapshot(false);
+  startupRetryTimer = setTimeout(() => {
+    startupRetryTimer = null;
+    if (!disposers.isDisposed && !latestSnapshot && !backendReadySeen) {
+      inFlightSnapshotPromise = null;
+      void fetchSnapshot(false);
+    }
+  }, STARTUP_RETRY_DELAY_MS);
 
   return teardown;
 }

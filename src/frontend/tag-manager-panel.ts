@@ -1,7 +1,6 @@
 import type { SpindleFrontendContext, SpindleModalHandle } from 'lumiverse-spindle-types';
 import type {
   BulkTagAction,
-  EntityFilterKind,
   ItemTargetRef,
   TagDefinition,
   TagFilterMode,
@@ -55,7 +54,6 @@ export interface TagManagerPanelActions {
   onCleanupTags: (options: {
     deleteUnused?: boolean;
     mergeCaseDuplicates?: boolean;
-    pruneOrphanedChats?: boolean;
   }) => Promise<void>;
   onUpdateSettings: (patch: Partial<TagManagerSettings>) => Promise<void>;
   onRequestPermissions: (missing: string[]) => Promise<void>;
@@ -63,24 +61,8 @@ export interface TagManagerPanelActions {
 
 type ActiveSubTab = 'browse' | 'manage';
 
-function itemKey(ref: ItemTargetRef): string {
-  return `${ref.kind}:${ref.id}`;
-}
-
-function parseItemKey(key: string): ItemTargetRef | null {
-  const idx = key.indexOf(':');
-  if (idx <= 0) return null;
-  const kind = key.slice(0, idx);
-  const id = key.slice(idx + 1);
-  if ((kind === 'character' || kind === 'chat') && id) {
-    return { kind, id };
-  }
-  return null;
-}
-
 export class TagManagerPanelView {
   private activeTab: ActiveSubTab = 'browse';
-  private entityKind: EntityFilterKind = 'all';
   private tagFilterMode: TagFilterMode = 'any';
   private selectedFilterTagIds = new Set<string>();
   private searchQuery = '';
@@ -88,7 +70,7 @@ export class TagManagerPanelView {
   private manageTagSearch = '';
   private manageTagVisibleLimit = MANAGE_TAGS_PAGE_SIZE;
 
-  private selectedItemKeys = new Set<string>();
+  private selectedCharIds = new Set<string>();
   private bulkTagIds = new Set<string>();
 
   private mergeSourceIds = new Set<string>();
@@ -96,13 +78,12 @@ export class TagManagerPanelView {
 
   private cleanupDeleteUnused = true;
   private cleanupMergeDuplicates = true;
-  private cleanupPruneChats = true;
 
   private snapshot: TagManagerSnapshot | null = null;
   private statusMessage: { text: string; isError: boolean } | null = null;
 
   private activeItemModal: SpindleModalHandle | null = null;
-  private activeItemModalTarget: ItemTargetRef | null = null;
+  private activeItemModalCharId: string | null = null;
   private activeTagModal: SpindleModalHandle | null = null;
 
   private readonly shell: HTMLElement;
@@ -173,11 +154,9 @@ export class TagManagerPanelView {
       this.mergeTargetId = '';
     }
 
-    const validItemKeys = new Set<string>();
-    for (const c of snapshot.characters) validItemKeys.add(itemKey({ kind: 'character', id: c.id }));
-    for (const c of snapshot.chats) validItemKeys.add(itemKey({ kind: 'chat', id: c.id }));
-    for (const key of Array.from(this.selectedItemKeys)) {
-      if (!validItemKeys.has(key)) this.selectedItemKeys.delete(key);
+    const validCharIds = new Set(snapshot.characters.map((c) => c.id));
+    for (const id of Array.from(this.selectedCharIds)) {
+      if (!validCharIds.has(id)) this.selectedCharIds.delete(id);
     }
 
     this.renderAll();
@@ -195,30 +174,25 @@ export class TagManagerPanelView {
   private renderStatusAndPermissions(): void {
     clearChildren(this.statusArea);
 
-    if (this.snapshot) {
-      const missing: string[] = [];
-      if (!this.snapshot.permissions.characters) missing.push('characters');
-      if (!this.snapshot.permissions.chats) missing.push('chats');
-      if (missing.length > 0) {
-        this.statusArea.appendChild(
+    if (this.snapshot && !this.snapshot.permissions.characters) {
+      this.statusArea.appendChild(
+        el(
+          'div',
+          { className: 'ltm-banner' },
+          el('span', null, 'Permissions needed: characters'),
           el(
-            'div',
-            { className: 'ltm-banner' },
-            el('span', null, `Permissions needed: ${missing.join(', ')}`),
-            el(
-              'button',
-              {
-                type: 'button',
-                className: 'ltm-btn ltm-btn-primary ltm-btn-sm',
-                onClick: () => {
-                  void this.actions.onRequestPermissions(missing);
-                },
+            'button',
+            {
+              type: 'button',
+              className: 'ltm-btn ltm-btn-primary ltm-btn-sm',
+              onClick: () => {
+                void this.actions.onRequestPermissions(['characters']);
               },
-              'Grant Permissions',
-            ),
+            },
+            'Grant Permissions',
           ),
-        );
-      }
+        ),
+      );
     }
 
     if (this.statusMessage) {
@@ -243,8 +217,7 @@ export class TagManagerPanelView {
 
     const cleanupIssueCount = this.snapshot
       ? this.snapshot.cleanupReport.unusedTagIds.length +
-        this.snapshot.cleanupReport.duplicateGroups.length +
-        this.snapshot.cleanupReport.orphanedChatIds.length
+        this.snapshot.cleanupReport.duplicateGroups.length
       : 0;
 
     const header = el(
@@ -302,7 +275,7 @@ export class TagManagerPanelView {
           {
             type: 'button',
             className: 'ltm-btn ltm-btn-sm',
-            title: 'Refresh characters, chats, and tags',
+            title: 'Refresh characters and tags',
             onClick: () => {
               void this.actions.onRefresh();
             },
@@ -326,10 +299,9 @@ export class TagManagerPanelView {
   }
 
   private getFilteredItems(snap: TagManagerSnapshot): BrowseItem[] {
-    const allItems = toBrowseItems(snap.characters, snap.chats);
+    const allItems = toBrowseItems(snap.characters);
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
     return filterBrowseItems(allItems, tagsById, {
-      entityKind: this.entityKind,
       tagFilterMode: this.tagFilterMode,
       selectedTagIds: Array.from(this.selectedFilterTagIds),
       searchQuery: this.searchQuery,
@@ -339,33 +311,13 @@ export class TagManagerPanelView {
   private renderBrowseView(snap: TagManagerSnapshot): void {
     const controlsCard = el('div', { className: 'ltm-card' });
 
-    const entityTabs = el(
+    const topControls = el(
       'div',
       { className: 'ltm-row-between' },
       el(
-        'div',
-        { className: 'ltm-filter-pills' },
-        ...(['all', 'character', 'chat'] as const).map((kind) => {
-          const label =
-            kind === 'all'
-              ? `All (${snap.characters.length + snap.chats.length})`
-              : kind === 'character'
-                ? `Characters (${snap.characters.length})`
-                : `Chats (${snap.chats.length})`;
-          return el(
-            'button',
-            {
-              type: 'button',
-              className: `ltm-chip-btn ${this.entityKind === kind ? 'is-selected' : ''}`,
-              onClick: () => {
-                this.entityKind = kind;
-                this.browseVisibleLimit = BROWSE_PAGE_SIZE;
-                this.renderAll();
-              },
-            },
-            label,
-          );
-        }),
+        'span',
+        { className: 'ltm-item-subtitle' },
+        `${snap.characters.length} character(s) · ${snap.tags.length} tag(s)`,
       ),
       el(
         'select',
@@ -386,13 +338,13 @@ export class TagManagerPanelView {
         el('option', { value: 'untagged' }, 'Untagged only'),
       ),
     );
-    controlsCard.appendChild(entityTabs);
+    controlsCard.appendChild(topControls);
 
     const searchInput = el('input', {
       type: 'search',
       className: 'ltm-input',
-      placeholder: 'Search characters, chats, or tag names...',
-      ariaLabel: 'Search characters, chats, or tags',
+      placeholder: 'Search characters or tag names...',
+      ariaLabel: 'Search characters or tags',
       value: this.searchQuery,
       onInput: (e) => {
         this.searchQuery = (e.target as HTMLInputElement).value;
@@ -420,7 +372,6 @@ export class TagManagerPanelView {
     const snap = this.snapshot;
     if (!snap || !this.browseListArea || !this.bulkBarArea) return;
 
-    // 1. Tag List section (ordered by categories with divider symbols)
     this.browseTagList.update({
       tags: snap.tags,
       categories: snap.categories,
@@ -435,10 +386,10 @@ export class TagManagerPanelView {
 
     const filtered = this.getFilteredItems(snap);
 
-    // 2. Bulk selection & action bar
+    // Bulk selection & action bar
     clearChildren(this.bulkBarArea);
     const bulkWrap = el('div', {
-      className: this.selectedItemKeys.size > 0 ? 'ltm-bulk-bar' : 'ltm-row-between',
+      className: this.selectedCharIds.size > 0 ? 'ltm-bulk-bar' : 'ltm-row-between',
     });
 
     const selectionControls = el(
@@ -447,9 +398,9 @@ export class TagManagerPanelView {
       el(
         'span',
         { className: 'ltm-item-subtitle' },
-        this.selectedItemKeys.size > 0
-          ? `${this.selectedItemKeys.size} selected · ${filtered.length} shown`
-          : `${filtered.length} item(s) shown`,
+        this.selectedCharIds.size > 0
+          ? `${this.selectedCharIds.size} selected · ${filtered.length} matching`
+          : `${filtered.length} character(s) shown`,
       ),
       filtered.length > 0
         ? el(
@@ -459,7 +410,7 @@ export class TagManagerPanelView {
               className: 'ltm-btn ltm-btn-sm',
               onClick: () => {
                 for (const item of filtered) {
-                  this.selectedItemKeys.add(itemKey({ kind: item.kind, id: item.id }));
+                  this.selectedCharIds.add(item.id);
                 }
                 this.updateBrowseDynamicRegions();
               },
@@ -467,14 +418,14 @@ export class TagManagerPanelView {
             'Select Visible',
           )
         : null,
-      this.selectedItemKeys.size > 0
+      this.selectedCharIds.size > 0
         ? el(
             'button',
             {
               type: 'button',
               className: 'ltm-btn ltm-btn-sm',
               onClick: () => {
-                this.selectedItemKeys.clear();
+                this.selectedCharIds.clear();
                 this.updateBrowseDynamicRegions();
               },
             },
@@ -484,7 +435,7 @@ export class TagManagerPanelView {
     );
     bulkWrap.appendChild(selectionControls);
 
-    if (this.selectedItemKeys.size > 0) {
+    if (this.selectedCharIds.size > 0) {
       const bulkTagRow = el('div', { className: 'ltm-filter-pills ltm-chip-scroll' });
       for (const tag of snap.tags) {
         const active = this.bulkTagIds.has(tag.id);
@@ -507,9 +458,10 @@ export class TagManagerPanelView {
       }
       bulkWrap.appendChild(bulkTagRow);
 
-      const selectedTargets = Array.from(this.selectedItemKeys)
-        .map(parseItemKey)
-        .filter((ref): ref is ItemTargetRef => ref !== null);
+      const selectedTargets: ItemTargetRef[] = Array.from(this.selectedCharIds).map((id) => ({
+        kind: 'character',
+        id,
+      }));
       const selectedTagIds = Array.from(this.bulkTagIds);
 
       bulkWrap.appendChild(
@@ -547,8 +499,8 @@ export class TagManagerPanelView {
               className: 'ltm-btn ltm-btn-danger ltm-btn-sm',
               onClick: async () => {
                 const { confirmed } = await this.ctx.ui.showConfirm({
-                  title: 'Replace Tags on Selected Items',
-                  message: `Replace existing tags on ${selectedTargets.length} item(s) with ${selectedTagIds.length} selected tag(s)?`,
+                  title: 'Replace Tags on Selected Characters',
+                  message: `Replace existing tags on ${selectedTargets.length} character(s) with ${selectedTagIds.length} selected tag(s)?`,
                   variant: 'warning',
                   confirmLabel: 'Replace',
                 });
@@ -565,11 +517,11 @@ export class TagManagerPanelView {
 
     this.bulkBarArea.appendChild(bulkWrap);
 
-    // 3. Item cards (tags grouped by category with dividers)
+    // Character cards (tags grouped by category with dividers)
     clearChildren(this.browseListArea);
     if (filtered.length === 0) {
       this.browseListArea.appendChild(
-        el('div', { className: 'ltm-empty' }, 'No characters or chats match your filters.'),
+        el('div', { className: 'ltm-empty' }, 'No characters match your filters.'),
       );
       return;
     }
@@ -577,17 +529,16 @@ export class TagManagerPanelView {
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
     const shownItems = filtered.slice(0, this.browseVisibleLimit);
     for (const item of shownItems) {
-      const ref: ItemTargetRef = { kind: item.kind, id: item.id };
-      const key = itemKey(ref);
-      const isChecked = this.selectedItemKeys.has(key);
+      const ref: ItemTargetRef = { kind: 'character', id: item.id };
+      const isChecked = this.selectedCharIds.has(item.id);
 
       const checkbox = el('input', {
         type: 'checkbox',
         checked: isChecked,
         ariaLabel: `Select ${item.title}`,
         onChange: () => {
-          if (checkbox.checked) this.selectedItemKeys.add(key);
-          else this.selectedItemKeys.delete(key);
+          if (checkbox.checked) this.selectedCharIds.add(item.id);
+          else this.selectedCharIds.delete(item.id);
           this.updateBrowseDynamicRegions();
         },
       });
@@ -616,24 +567,18 @@ export class TagManagerPanelView {
               'div',
               { style: { minWidth: '0', flex: '1' } },
               el('div', { className: 'ltm-item-title', title: item.title }, item.title),
-              el('div', { className: 'ltm-item-subtitle' }, item.subtitle),
             ),
           ),
           el(
-            'div',
-            { className: 'ltm-row' },
-            el('span', { className: 'ltm-kind-badge' }, item.kind === 'character' ? 'Char' : 'Chat'),
-            el(
-              'button',
-              {
-                type: 'button',
-                className: 'ltm-btn ltm-btn-sm',
-                onClick: () => {
-                  this.openItemTagModal(ref);
-                },
+            'button',
+            {
+              type: 'button',
+              className: 'ltm-btn ltm-btn-sm',
+              onClick: () => {
+                this.openItemTagModal(item.id);
               },
-              '+ Tag',
-            ),
+            },
+            '+ Tag',
           ),
         ),
         pillsRow,
@@ -650,7 +595,7 @@ export class TagManagerPanelView {
           el(
             'span',
             { className: 'ltm-item-subtitle' },
-            `Showing ${shownItems.length} of ${filtered.length} matching items`,
+            `Showing ${shownItems.length} of ${filtered.length} matching characters`,
           ),
           el(
             'div',
@@ -685,11 +630,11 @@ export class TagManagerPanelView {
     }
   }
 
-  private openItemTagModal(ref: ItemTargetRef): void {
+  private openItemTagModal(charId: string): void {
     this.activeItemModal?.dismiss();
-    this.activeItemModalTarget = ref;
+    this.activeItemModalCharId = charId;
     const modal = this.ctx.ui.showModal({
-      title: ref.kind === 'character' ? 'Edit Character Tags' : 'Edit Chat Tags',
+      title: 'Edit Character Tags',
       width: 440,
       maxHeight: 520,
     });
@@ -697,54 +642,34 @@ export class TagManagerPanelView {
     modal.onDismiss(() => {
       if (this.activeItemModal === modal) {
         this.activeItemModal = null;
-        this.activeItemModalTarget = null;
+        this.activeItemModalCharId = null;
       }
     });
     this.refreshItemModal();
   }
 
   private refreshItemModal(): void {
-    if (!this.activeItemModal || !this.activeItemModalTarget || !this.snapshot) return;
+    if (!this.activeItemModal || !this.activeItemModalCharId || !this.snapshot) return;
     const root = this.activeItemModal.root;
     clearChildren(root);
     root.className = 'ltm-modal';
 
-    const ref = this.activeItemModalTarget;
-    if (ref.kind === 'character') {
-      const char = this.snapshot.characters.find((c) => c.id === ref.id);
-      if (!char) {
-        root.appendChild(el('div', { className: 'ltm-empty' }, 'Character no longer exists.'));
-        return;
-      }
-      root.appendChild(
-        buildTargetTagSection({
-          title: char.name,
-          subtitle: 'Character Card',
-          target: ref,
-          assignedTagIds: char.tagIds,
-          tags: this.snapshot.tags,
-          onToggleTag: this.actions.onToggleItemTag,
-          onCreateAndAssign: this.actions.onCreateAndAssign,
-        }),
-      );
-    } else {
-      const chat = this.snapshot.chats.find((c) => c.id === ref.id);
-      if (!chat) {
-        root.appendChild(el('div', { className: 'ltm-empty' }, 'Chat no longer exists.'));
-        return;
-      }
-      root.appendChild(
-        buildTargetTagSection({
-          title: chat.name || 'Untitled Chat',
-          subtitle: chat.characterName ? `Chat · ${chat.characterName}` : 'Chat Session',
-          target: ref,
-          assignedTagIds: chat.tagIds,
-          tags: this.snapshot.tags,
-          onToggleTag: this.actions.onToggleItemTag,
-          onCreateAndAssign: this.actions.onCreateAndAssign,
-        }),
-      );
+    const char = this.snapshot.characters.find((c) => c.id === this.activeItemModalCharId);
+    if (!char) {
+      root.appendChild(el('div', { className: 'ltm-empty' }, 'Character no longer exists.'));
+      return;
     }
+    root.appendChild(
+      buildTargetTagSection({
+        title: char.name,
+        subtitle: 'Character Card',
+        target: { kind: 'character', id: char.id },
+        assignedTagIds: char.tagIds,
+        tags: this.snapshot.tags,
+        onToggleTag: this.actions.onToggleItemTag,
+        onCreateAndAssign: this.actions.onCreateAndAssign,
+      }),
+    );
   }
 
   private renderManageView(snap: TagManagerSnapshot): void {
@@ -901,7 +826,7 @@ export class TagManagerPanelView {
       ),
     );
 
-    // 2. Tag Directory (searchable + paginated for large tag counts)
+    // 2. Tag Directory (searchable + paginated)
     const directoryCard = el(
       'section',
       { className: 'ltm-card' },
@@ -938,7 +863,7 @@ export class TagManagerPanelView {
 
       const shownTags = matchingTags.slice(0, this.manageTagVisibleLimit);
       for (const tag of shownTags) {
-        const usage = snap.usageByTagId[tag.id] ?? { characters: 0, chats: 0, total: 0 };
+        const usage = snap.usageByTagId[tag.id] ?? { characters: 0, total: 0 };
         const catName = tag.categoryId ? categoriesById.get(tag.categoryId)?.name : null;
         directoryList.appendChild(
           el(
@@ -955,7 +880,7 @@ export class TagManagerPanelView {
                 el(
                   'span',
                   { className: 'ltm-item-subtitle' },
-                  `${usage.characters} char · ${usage.chats} chat`,
+                  `${usage.characters} character(s)`,
                 ),
               ),
               el(
@@ -996,7 +921,7 @@ export class TagManagerPanelView {
                     onClick: async () => {
                       const { confirmed } = await this.ctx.ui.showConfirm({
                         title: `Delete "${tag.name}"`,
-                        message: `Remove "${tag.name}" from ${usage.characters} character(s) and ${usage.chats} chat(s)?`,
+                        message: `Remove "${tag.name}" from ${usage.characters} character(s)?`,
                         variant: 'danger',
                         confirmLabel: 'Delete Tag',
                       });
@@ -1146,8 +1071,8 @@ export class TagManagerPanelView {
       this.bodyArea.appendChild(mergeCard);
     }
 
-    // 4. Cleanup & Settings Card
-    const { unusedTagIds, duplicateGroups, orphanedChatIds } = snap.cleanupReport;
+    // 4. Cleanup & Preferences Card
+    const { unusedTagIds, duplicateGroups } = snap.cleanupReport;
     const makeToggle = (label: string, checked: boolean, onChange: (val: boolean) => void) => {
       const input = el('input', {
         type: 'checkbox',
@@ -1183,13 +1108,6 @@ export class TagManagerPanelView {
           this.cleanupMergeDuplicates = v;
         },
       ),
-      makeToggle(
-        `Prune deleted chat records (${orphanedChatIds.length} orphaned)`,
-        this.cleanupPruneChats,
-        (v) => {
-          this.cleanupPruneChats = v;
-        },
-      ),
       el(
         'button',
         {
@@ -1206,7 +1124,6 @@ export class TagManagerPanelView {
               await this.actions.onCleanupTags({
                 deleteUnused: this.cleanupDeleteUnused,
                 mergeCaseDuplicates: this.cleanupMergeDuplicates,
-                pruneOrphanedChats: this.cleanupPruneChats,
               });
             }
           },
@@ -1236,13 +1153,6 @@ export class TagManagerPanelView {
             'Apply',
           ),
         ),
-      ),
-      makeToggle(
-        'Inherit chat tags when a chat is forked',
-        snap.settings.inheritTagsOnFork,
-        (v) => {
-          void this.actions.onUpdateSettings({ inheritTagsOnFork: v });
-        },
       ),
     );
 

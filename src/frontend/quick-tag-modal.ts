@@ -182,7 +182,6 @@ export function buildTargetTagSection(opts: TargetTagSectionOptions): HTMLElemen
 
 export interface QuickTagModalController {
   open(params: {
-    chatId: string | null;
     characterId: string | null;
     getSnapshot: () => TagManagerSnapshot | null;
   }): void;
@@ -200,7 +199,6 @@ export function createQuickTagModalController(
   },
 ): QuickTagModalController {
   let activeModal: SpindleModalHandle | null = null;
-  let currentChatId: string | null = null;
   let currentCharacterId: string | null = null;
   let latestSnapshot: TagManagerSnapshot | null = null;
 
@@ -216,54 +214,29 @@ export function createQuickTagModalController(
       return;
     }
 
-    const missing: string[] = [];
-    if (!snap.permissions.characters) missing.push('characters');
-    if (!snap.permissions.chats) missing.push('chats');
-    if (missing.length > 0) {
+    if (!snap.permissions.characters) {
       root.appendChild(
         el(
           'div',
           { className: 'ltm-banner' },
-          el('span', null, `Missing permissions: ${missing.join(', ')}`),
+          el('span', null, 'Missing permission: characters'),
           el(
             'button',
             {
               type: 'button',
               className: 'ltm-btn ltm-btn-primary ltm-btn-sm',
               onClick: () => {
-                void actions.onRequestPermissions(missing);
+                void actions.onRequestPermissions(['characters']);
               },
             },
-            'Grant Permissions',
+            'Grant Permission',
           ),
         ),
       );
     }
 
-    let renderedAny = false;
-
-    if (currentChatId) {
-      const chat = snap.chats.find((c) => c.id === currentChatId);
-      renderedAny = true;
-      root.appendChild(
-        buildTargetTagSection({
-          title: chat ? chat.name || 'Untitled Chat' : 'Active Chat',
-          subtitle: chat?.characterName ? `Chat · ${chat.characterName}` : 'Current Chat',
-          target: { kind: 'chat', id: currentChatId },
-          assignedTagIds: chat?.tagIds ?? [],
-          tags: snap.tags,
-          disabledReason: !snap.permissions.chats
-            ? 'Grant "chats" permission to tag chats.'
-            : null,
-          onToggleTag: actions.onToggleTag,
-          onCreateAndAssign: actions.onCreateAndAssign,
-        }),
-      );
-    }
-
     if (currentCharacterId) {
       const char = snap.characters.find((c) => c.id === currentCharacterId);
-      renderedAny = true;
       root.appendChild(
         buildTargetTagSection({
           title: char ? char.name : 'Active Character',
@@ -278,14 +251,12 @@ export function createQuickTagModalController(
           onCreateAndAssign: actions.onCreateAndAssign,
         }),
       );
-    }
-
-    if (!renderedAny) {
+    } else {
       root.appendChild(
         el(
           'div',
           { className: 'ltm-empty' },
-          'No active chat or character selected. Open the full Tag Manager to browse and organize your library.',
+          'No active character selected. Open the full Tag Manager to browse and organize your characters.',
         ),
       );
     }
@@ -312,8 +283,7 @@ export function createQuickTagModalController(
   };
 
   return {
-    open({ chatId, characterId, getSnapshot }) {
-      currentChatId = chatId;
+    open({ characterId, getSnapshot }) {
       currentCharacterId = characterId;
       latestSnapshot = getSnapshot();
 
@@ -323,7 +293,7 @@ export function createQuickTagModalController(
       }
 
       const modal = ctx.ui.showModal({
-        title: 'Quick Tag',
+        title: 'Quick Tag Character',
         width: 460,
         maxHeight: 560,
       });

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { CharacterDTO, ChatDTO } from 'lumiverse-spindle-types';
+import type { CharacterDTO } from 'lumiverse-spindle-types';
 import { initTagManagerBackend } from '../src/backend/index.js';
 import { setup } from '../src/frontend.js';
 import { createMockLumiverseHost } from './mock-host.js';
@@ -33,17 +33,6 @@ function makeChar(id: string, name: string, tags: string[] = []): CharacterDTO {
   };
 }
 
-function makeChat(id: string, characterId: string, name: string): ChatDTO {
-  return {
-    id,
-    character_id: characterId,
-    name,
-    metadata: {},
-    created_at: 1000,
-    updated_at: 1000,
-  };
-}
-
 describe('Tag Manager frontend + mock Lumiverse host', () => {
   test('requires frontend-uuid-v1 capability and never references crypto.randomUUID', () => {
     const missingUuidHost = createMockLumiverseHost({
@@ -66,9 +55,9 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
   test('registers drawer tab, input bar Extras action, landing Tag List, and character editor tab on initial load', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra', ['Fantasy'])],
-      chats: [makeChat('ch1', 'c1', 'Moonlit Inn')],
       activeChatId: 'ch1',
       activeCharacterId: 'c1',
+      permissions: ['characters'],
     });
 
     const disposeBackend = initTagManagerBackend(host.spindle);
@@ -78,7 +67,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     expect(host.drawerTabs).toHaveLength(1);
     expect(host.charEditorTabs).toHaveLength(1);
     expect(host.inputBarActions).toHaveLength(1);
-    expect(host.inputBarActions[0]!.label).toBe('Chat Tags (1)');
+    expect(host.inputBarActions[0]!.label).toBe('Character Tags (1)');
     expect(host.inputBarActions[0]!.subtitle).toBe('Fantasy');
     expect(host.inputBarActions[0]!.enabled).toBe(true);
     expect(host.injectedStyles).toHaveLength(1);
@@ -86,7 +75,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     expect(host.registeredCommands).toEqual([
       'open-tag-manager',
       'manage-tag-categories',
-      'quick-tag-active-chat',
+      'quick-tag-active-character',
     ]);
 
     const landingMount = host.mountNodes.get('landing_characters');
@@ -96,8 +85,30 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
 
     const drawerRoot = host.drawerTabs[0]!.handle.root;
     expect(drawerRoot.textContent).toContain('Lyra');
-    expect(drawerRoot.textContent).toContain('Moonlit Inn');
     expect(drawerRoot.textContent).toContain('Fantasy');
+
+    disposeFrontend();
+    disposeBackend();
+  });
+
+  test('recovers cleanly when backend initializes after frontend (ltm:backend_ready handshake)', async () => {
+    const host = createMockLumiverseHost({
+      characters: [makeChar('c1', 'Lyra', ['Sci-Fi'])],
+      activeChatId: 'ch1',
+      activeCharacterId: 'c1',
+      permissions: ['characters'],
+    });
+
+    // Mount frontend BEFORE backend is initialized
+    const disposeFrontend = setup(host.ctx);
+    await tick(30);
+    expect(host.drawerTabs[0]!.handle.root.textContent).toContain('Loading Tag Manager...');
+
+    // Now initialize backend -> emits ltm:backend_ready -> frontend fetches snapshot cleanly
+    const disposeBackend = initTagManagerBackend(host.spindle);
+    await tick(50);
+    expect(host.drawerTabs[0]!.handle.root.textContent).toContain('Lyra');
+    expect(host.drawerTabs[0]!.handle.root.textContent).toContain('Sci-Fi');
 
     disposeFrontend();
     disposeBackend();
@@ -106,9 +117,9 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
   test('handles late-arriving landing_characters mount point and missing optional host primitives', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra', ['Sci-Fi'])],
-      chats: [makeChat('ch1', 'c1', 'Orbital Station')],
       activeChatId: null,
       activeCharacterId: null,
+      permissions: ['characters'],
       mountPointsInitiallyMissing: true,
       omitCharacterEditor: true,
       omitInputBarAction: true,
@@ -122,7 +133,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
 
     expect(host.mountNodes.has('landing_characters')).toBe(false);
 
-    // Host navigates to landing and renders landing_characters late
     host.setMountPointAvailable('landing_characters', true);
     host.setActiveChat('ch1', 'c1');
     await tick();
@@ -137,9 +147,9 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
   test('tears down cleanly and re-initializes without duplicate listeners or orphaned DOM', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra', ['Mystery'])],
-      chats: [makeChat('ch1', 'c1', 'Case 1')],
       activeChatId: 'ch1',
       activeCharacterId: 'c1',
+      permissions: ['characters'],
     });
 
     const disposeBackend1 = initTagManagerBackend(host.spindle);
@@ -163,7 +173,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     expect(host.charEditorTabs[0]!.destroyed).toBe(true);
     expect(host.inputBarActions[0]!.destroyed).toBe(true);
 
-    // Second init works identically without duplicate handlers
     const disposeBackend2 = initTagManagerBackend(host.spindle);
     const disposeFrontend2 = setup(host.ctx);
     await tick();
@@ -176,19 +185,18 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     disposeBackend2();
   });
 
-  test('supports full UI flow: quick-tag modal, character editor tab, tag creation, bulk tag, and keyboard safe-area inset', async () => {
+  test('supports full UI flow: quick-tag modal, character editor tab, tag creation, and keyboard safe-area inset', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra'), makeChar('c2', 'Kael')],
-      chats: [makeChat('ch1', 'c1', 'Session A')],
       activeChatId: 'ch1',
       activeCharacterId: 'c1',
+      permissions: ['characters'],
     });
 
     const disposeBackend = initTagManagerBackend(host.spindle);
     const disposeFrontend = setup(host.ctx);
     await tick();
 
-    // 1. Mobile virtual keyboard state updates CSS custom property
     host.setKeyboardState({
       visible: true,
       insetBottom: 280,
@@ -198,7 +206,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     const shell = host.drawerTabs[0]!.handle.root.querySelector('.ltm-root') as HTMLElement;
     expect(shell.style.getPropertyValue('--ltm-keyboard-inset')).toBe('280px');
 
-    // 2. Click Chat Tags option in the chat input Extras menu -> opens Quick Tag modal -> create & assign tag
+    // Click Character Tags option in input Extras menu -> opens Quick Tag modal -> create & assign tag
     host.inputBarActions[0]!.click();
     await tick();
 
@@ -211,12 +219,13 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick(40);
 
     expect(host.drawerTabs[0]!.badge).toBe('1');
-    expect(host.inputBarActions[0]!.label).toBe('Chat Tags (1)');
+    expect(host.inputBarActions[0]!.label).toBe('Character Tags (1)');
     expect(host.inputBarActions[0]!.subtitle).toContain('Pinned');
+    expect(host.characters.find((c) => c.id === 'c1')?.tags).toEqual(['Pinned']);
 
     host.modals[0]!.handle.dismiss();
 
-    // 3. Character Editor "Tags" tab shows and toggles tags for selected character
+    // Character Editor "Tags" tab shows and toggles tags for selected character
     host.setCharacterEditorState({ open: true, characterId: 'c2', activeTabId: 'character-tags' });
     await tick();
     const charTabRoot = host.charEditorTabs[0]!.handle.root;
@@ -229,7 +238,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
 
     expect(host.characters.find((c) => c.id === 'c2')?.tags).toEqual(['Pinned']);
 
-    // 4. Search input in Browse view filters items while preserving focus/value
+    // Search input in Browse view filters characters
     const drawerRoot = host.drawerTabs[0]!.handle.root;
     const searchInput = drawerRoot.querySelector('input[type="search"]') as HTMLInputElement;
     searchInput.value = 'Kael';
@@ -238,8 +247,8 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     expect(drawerRoot.querySelectorAll('.ltm-item-card')).toHaveLength(1);
     expect(drawerRoot.querySelector('.ltm-item-card')?.textContent).toContain('Kael');
 
-    // 5. USER_LOGGED_OUT clears badge and closes any open modal
-    await host.invokeCommand('quick-tag-active-chat');
+    // USER_LOGGED_OUT clears badge and closes any open modal
+    await host.invokeCommand('quick-tag-active-character');
     await tick(30);
     expect(host.modals.filter((m) => !m.dismissed)).toHaveLength(1);
     host.emitFrontendEvent('USER_LOGGED_OUT', { userId: 'user-1', reason: 'logout' });
@@ -251,10 +260,9 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     disposeBackend();
   });
 
-  test('handles missing permissions and grants them via permission banner', async () => {
+  test('handles missing characters permission and grants it via permission banner', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra', ['HiddenTag'])],
-      chats: [makeChat('ch1', 'c1', 'Secret Chat')],
       permissions: [],
     });
 
@@ -263,7 +271,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick();
 
     const drawerRoot = host.drawerTabs[0]!.handle.root;
-    expect(drawerRoot.textContent).toContain('Permissions needed: characters, chats');
+    expect(drawerRoot.textContent).toContain('Permissions needed: characters');
     const grantBtn = Array.from(drawerRoot.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Grant Permissions'),
     ) as HTMLButtonElement;
@@ -272,18 +280,17 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
 
     expect(drawerRoot.textContent).not.toContain('Permissions needed');
     expect(drawerRoot.textContent).toContain('Lyra');
-    expect(drawerRoot.textContent).toContain('Secret Chat');
 
     disposeFrontend();
     disposeBackend();
   });
 
-  test('exercises Manage Tags tab (create, edit, merge, cleanup, delete) and bulk selection in Browse', async () => {
+  test('exercises Manage Tags tab (create, merge, cleanup) and bulk selection in Browse', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra', ['Alpha']), makeChar('c2', 'Kael', ['Beta'])],
-      chats: [makeChat('ch1', 'c1', 'Intro')],
       activeChatId: 'ch1',
       activeCharacterId: 'c1',
+      permissions: ['characters'],
       confirmResult: true,
     });
 
@@ -293,14 +300,12 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
 
     const drawerRoot = host.drawerTabs[0]!.handle.root;
 
-    // 1. Switch to Manage Tags tab
     const manageTabBtn = Array.from(drawerRoot.querySelectorAll('button.ltm-tab-btn')).find((b) =>
       b.textContent?.includes('Manage Tags'),
     ) as HTMLButtonElement;
     manageTabBtn.click();
     await tick();
 
-    // Create an unused tag "Temp"
     const nameInput = drawerRoot.querySelector('input[aria-label="New tag name"]') as HTMLInputElement;
     nameInput.value = 'Temp';
     const createBtn = Array.from(drawerRoot.querySelectorAll('button')).find((b) =>
@@ -310,7 +315,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick(40);
     expect(drawerRoot.textContent).toContain('Temp');
 
-    // Merge Alpha into Beta
     const mergeChips = Array.from(drawerRoot.querySelectorAll('button.ltm-chip-btn')).filter((b) =>
       b.textContent?.includes('Alpha'),
     );
@@ -331,7 +335,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
 
     expect(host.characters.find((c) => c.id === 'c1')?.tags).toEqual(['Beta']);
 
-    // Run Cleanup to delete unused "Temp"
     const cleanupBtn = Array.from(drawerRoot.querySelectorAll('button')).find((b) =>
       b.textContent === 'Run Cleanup',
     ) as HTMLButtonElement;
@@ -339,7 +342,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick(40);
     expect(drawerRoot.textContent).not.toContain('Temp');
 
-    // 2. Switch back to Browse & Filter, select visible items, bulk-add Beta
     const browseTabBtn = Array.from(drawerRoot.querySelectorAll('button.ltm-tab-btn')).find((b) =>
       b.textContent?.includes('Browse & Filter'),
     ) as HTMLButtonElement;
@@ -364,16 +366,16 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     bulkAddBtn.click();
     await tick(40);
 
-    expect(drawerRoot.textContent).toContain('Updated 3 item(s).');
+    expect(drawerRoot.textContent).toContain('Updated 2 character(s).');
 
     disposeFrontend();
     disposeBackend();
   });
 
-  test('opens Manage tag categories modal from Tag List, sorts categories & tags, updates character cards, and renders dividers', async () => {
+  test('opens Manage tag categories modal from Tag List, sorts categories & tags, updates character cards, and renders dividers & descriptions', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Aria', ['Husband', 'OC'])],
-      chats: [],
+      permissions: ['characters'],
       confirmResult: true,
     });
 
@@ -392,7 +394,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     expect(host.modals[0]!.options.title).toBe('Manage tag categories');
     const modalRoot = host.modals[0]!.handle.root;
 
-    // Set divider symbol to "ϑϱ" and create two categories: "Relation" then "Main"
     const dividerInput = modalRoot.querySelector('input[aria-label="Group divider symbol"]') as HTMLInputElement;
     dividerInput.value = 'ϑϱ';
     dividerInput.dispatchEvent(new Event('input'));
@@ -408,14 +409,12 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     addCatBtn.click();
     await tick();
 
-    // Move "Main" above "Relation" using "↑ Category"
     const upButtons = Array.from(modalRoot.querySelectorAll('button')).filter(
       (b) => b.textContent === '↑ Category' && !(b as HTMLButtonElement).disabled,
     ) as HTMLButtonElement[];
     upButtons[0]!.click();
     await tick();
 
-    // Assign OC -> Main and Husband -> Relation, and add a 1-sentence description to OC
     const ocDescInput = modalRoot.querySelector('input[aria-label="Description for tag OC"]') as HTMLInputElement;
     ocDescInput.value = 'Original character created by the user.';
     ocDescInput.dispatchEvent(new Event('input'));
@@ -432,22 +431,17 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     husbandCatSelect.dispatchEvent(new Event('change'));
     await tick();
 
-    // Save & apply
     const saveBtn = Array.from(modalRoot.querySelectorAll('button')).find((b) =>
       b.textContent === 'Save & apply',
     ) as HTMLButtonElement;
     saveBtn.click();
     await tick(50);
 
-    // Native character card tags updated in Main -> Relation order!
     expect(host.characters[0]?.tags).toEqual(['OC', 'Husband']);
-
-    // Tag List on landing_characters shows divider symbol "ϑϱ" without category names
     expect(landingMount.textContent).toContain('ϑϱ');
     expect(landingMount.textContent).not.toContain('Main');
     expect(landingMount.textContent).not.toContain('Relation');
 
-    // Selecting OC in Tag List displays its saved description in the preview box & tooltip
     const ocPill = Array.from(landingMount.querySelectorAll('.ltm-taglist-pill')).find((b) =>
       b.textContent === 'OC',
     ) as HTMLButtonElement;
@@ -456,7 +450,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick();
     expect(landingMount.textContent).toContain('Original character created by the user.');
 
-    // Toggle Hide/Show in Tag List
     const hideBtn = Array.from(landingMount.querySelectorAll('button')).find((b) =>
       b.textContent === 'Hide',
     ) as HTMLButtonElement;
@@ -475,13 +468,13 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     disposeBackend();
   });
 
-  test('paginates large character/chat lists and provides Tag List filter + Expand/Compact controls for mobile', async () => {
+  test('paginates large character lists and provides Tag List filter + Expand/Compact controls for mobile', async () => {
     const manyChars = Array.from({ length: 55 }, (_, i) =>
       makeChar(`c-${i}`, `Character ${i}`, i < 14 ? [`Tag-${i}`] : []),
     );
     const host = createMockLumiverseHost({
       characters: manyChars,
-      chats: [],
+      permissions: ['characters'],
     });
 
     const disposeBackend = initTagManagerBackend(host.spindle);
@@ -489,9 +482,8 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick(40);
 
     const drawerRoot = host.drawerTabs[0]!.handle.root;
-    // Browse caps initial render at 40 cards instead of all 55
     expect(drawerRoot.querySelectorAll('.ltm-item-card')).toHaveLength(40);
-    expect(drawerRoot.textContent).toContain('Showing 40 of 55 matching items');
+    expect(drawerRoot.textContent).toContain('Showing 40 of 55 matching characters');
 
     const showMoreBtn = Array.from(drawerRoot.querySelectorAll('button')).find((b) =>
       b.textContent === 'Show more',
@@ -500,7 +492,6 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick();
     expect(drawerRoot.querySelectorAll('.ltm-item-card')).toHaveLength(55);
 
-    // Landing Tag List with >10 tags has Filter tags... and Expand/Compact toggle
     const landingMount = host.mountNodes.get('landing_characters')!;
     const expandBtn = Array.from(landingMount.querySelectorAll('button')).find((b) =>
       b.textContent === 'Expand',

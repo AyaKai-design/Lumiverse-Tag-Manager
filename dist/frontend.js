@@ -88,34 +88,18 @@ function groupTagsByCategory(tags, categories) {
   }
   return groups;
 }
-function toBrowseItems(characters, chats) {
-  const charItems = characters.map((c) => ({
-    kind: "character",
+function toBrowseItems(characters) {
+  return characters.map((c) => ({
     id: c.id,
     title: c.name,
-    subtitle: "Character",
-    avatarUrl: c.avatarUrl,
     tagIds: c.tagIds,
     updatedAt: c.updatedAt
-  }));
-  const chatItems = chats.map((chat) => ({
-    kind: "chat",
-    id: chat.id,
-    title: chat.name || "Untitled Chat",
-    subtitle: chat.characterName ? `Chat · ${chat.characterName}` : "Chat",
-    avatarUrl: null,
-    tagIds: chat.tagIds,
-    updatedAt: chat.updatedAt
-  }));
-  return [...charItems, ...chatItems].sort((a, b) => b.updatedAt - a.updatedAt);
+  })).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 function filterBrowseItems(items, tagsById, criteria) {
   const query = criteria.searchQuery.trim().toLowerCase();
   const selectedIds = criteria.selectedTagIds;
   return items.filter((item) => {
-    if (criteria.entityKind !== "all" && item.kind !== criteria.entityKind) {
-      return false;
-    }
     if (criteria.tagFilterMode === "untagged") {
       if (item.tagIds.length > 0)
         return false;
@@ -140,12 +124,11 @@ function filterBrowseItems(items, tagsById, criteria) {
     }
     if (query.length > 0) {
       const titleMatch = item.title.toLowerCase().includes(query);
-      const subtitleMatch = item.subtitle.toLowerCase().includes(query);
       const tagMatch = item.tagIds.some((tagId) => {
         const tag = tagsById.get(tagId);
         return tag ? tag.name.toLowerCase().includes(query) : false;
       });
-      if (!titleMatch && !subtitleMatch && !tagMatch) {
+      if (!titleMatch && !tagMatch) {
         return false;
       }
     }
@@ -1068,7 +1051,6 @@ function buildTargetTagSection(opts) {
 }
 function createQuickTagModalController(ctx, actions) {
   let activeModal = null;
-  let currentChatId = null;
   let currentCharacterId = null;
   let latestSnapshot = null;
   const renderBody = () => {
@@ -1082,38 +1064,17 @@ function createQuickTagModalController(ctx, actions) {
       root.appendChild(el("div", { className: "ltm-empty" }, "Loading tags..."));
       return;
     }
-    const missing = [];
-    if (!snap.permissions.characters)
-      missing.push("characters");
-    if (!snap.permissions.chats)
-      missing.push("chats");
-    if (missing.length > 0) {
-      root.appendChild(el("div", { className: "ltm-banner" }, el("span", null, `Missing permissions: ${missing.join(", ")}`), el("button", {
+    if (!snap.permissions.characters) {
+      root.appendChild(el("div", { className: "ltm-banner" }, el("span", null, "Missing permission: characters"), el("button", {
         type: "button",
         className: "ltm-btn ltm-btn-primary ltm-btn-sm",
         onClick: () => {
-          actions.onRequestPermissions(missing);
+          actions.onRequestPermissions(["characters"]);
         }
-      }, "Grant Permissions")));
-    }
-    let renderedAny = false;
-    if (currentChatId) {
-      const chat = snap.chats.find((c) => c.id === currentChatId);
-      renderedAny = true;
-      root.appendChild(buildTargetTagSection({
-        title: chat ? chat.name || "Untitled Chat" : "Active Chat",
-        subtitle: chat?.characterName ? `Chat · ${chat.characterName}` : "Current Chat",
-        target: { kind: "chat", id: currentChatId },
-        assignedTagIds: chat?.tagIds ?? [],
-        tags: snap.tags,
-        disabledReason: !snap.permissions.chats ? 'Grant "chats" permission to tag chats.' : null,
-        onToggleTag: actions.onToggleTag,
-        onCreateAndAssign: actions.onCreateAndAssign
-      }));
+      }, "Grant Permission")));
     }
     if (currentCharacterId) {
       const char = snap.characters.find((c) => c.id === currentCharacterId);
-      renderedAny = true;
       root.appendChild(buildTargetTagSection({
         title: char ? char.name : "Active Character",
         subtitle: "Character Card",
@@ -1124,9 +1085,8 @@ function createQuickTagModalController(ctx, actions) {
         onToggleTag: actions.onToggleTag,
         onCreateAndAssign: actions.onCreateAndAssign
       }));
-    }
-    if (!renderedAny) {
-      root.appendChild(el("div", { className: "ltm-empty" }, "No active chat or character selected. Open the full Tag Manager to browse and organize your library."));
+    } else {
+      root.appendChild(el("div", { className: "ltm-empty" }, "No active character selected. Open the full Tag Manager to browse and organize your characters."));
     }
     root.appendChild(el("div", { className: "ltm-row-between" }, el("span", { className: "ltm-item-subtitle" }, `${snap.tags.length} total tags`), el("button", {
       type: "button",
@@ -1138,8 +1098,7 @@ function createQuickTagModalController(ctx, actions) {
     }, "Open Full Tag Manager")));
   };
   return {
-    open({ chatId, characterId, getSnapshot }) {
-      currentChatId = chatId;
+    open({ characterId, getSnapshot }) {
       currentCharacterId = characterId;
       latestSnapshot = getSnapshot();
       if (activeModal) {
@@ -1147,7 +1106,7 @@ function createQuickTagModalController(ctx, actions) {
         activeModal = null;
       }
       const modal = ctx.ui.showModal({
-        title: "Quick Tag",
+        title: "Quick Tag Character",
         width: 460,
         maxHeight: 560
       });
@@ -1183,27 +1142,6 @@ function createInlineControls(ctx, options) {
   let landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
   const landingSelectedTagIds = new Set;
   let landingResultsBox = null;
-  const landingTagList = new TagListWidget({
-    onToggleTag: (tagId) => {
-      if (landingSelectedTagIds.has(tagId)) {
-        landingSelectedTagIds.delete(tagId);
-      } else {
-        landingSelectedTagIds.add(tagId);
-      }
-      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
-      renderLandingTagList();
-    },
-    onManageTags: options.onOpenCategoryManager,
-    onClearSelection: () => {
-      landingSelectedTagIds.clear();
-      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
-      renderLandingTagList();
-    },
-    onVisibilityChange: () => {
-      if (latestSnapshot)
-        renderLandingResults(latestSnapshot);
-    }
-  });
   let inputBarAction = null;
   let inputBarClickUnsub = null;
   let charEditorTab = null;
@@ -1226,28 +1164,26 @@ function createInlineControls(ctx, options) {
   const syncInputBarAction = () => {
     if (disposed || !inputBarAction)
       return;
-    const { chatId, characterId } = ctx.getActiveChat();
-    const hasTarget = Boolean(chatId || characterId);
+    const { characterId } = ctx.getActiveChat();
+    const hasTarget = Boolean(characterId);
     inputBarAction.setEnabled(hasTarget);
     if (!hasTarget) {
-      inputBarAction.setLabel("Chat Tags");
-      inputBarAction.setSubtitle("Open a chat to quick-tag it");
+      inputBarAction.setLabel("Character Tags");
+      inputBarAction.setSubtitle("Open a character chat to quick-tag");
       return;
     }
     const snap = latestSnapshot;
-    const chatTags = snap && chatId ? snap.chats.find((c) => c.id === chatId)?.tagIds ?? [] : [];
     const charTags = snap && characterId ? snap.characters.find((c) => c.id === characterId)?.tagIds ?? [] : [];
-    const combinedIds = chatTags.length > 0 ? chatTags : charTags;
-    if (!snap || combinedIds.length === 0) {
-      inputBarAction.setLabel("Chat Tags");
-      inputBarAction.setSubtitle("Add or edit tags for this chat & character");
+    if (!snap || charTags.length === 0) {
+      inputBarAction.setLabel("Character Tags");
+      inputBarAction.setSubtitle("Add or edit tags for this character");
       return;
     }
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
-    const names = combinedIds.map((id) => tagsById.get(id)?.name).filter((name) => Boolean(name));
+    const names = charTags.map((id) => tagsById.get(id)?.name).filter((name) => Boolean(name));
     const preview = names.length <= 3 ? names.join(", ") : `${names.slice(0, 3).join(", ")} +${names.length - 3}`;
-    inputBarAction.setLabel(`Chat Tags (${combinedIds.length})`);
-    inputBarAction.setSubtitle(preview || `${combinedIds.length} tag(s) assigned`);
+    inputBarAction.setLabel(`Character Tags (${charTags.length})`);
+    inputBarAction.setSubtitle(preview || `${charTags.length} tag(s) assigned`);
   };
   const renderLandingResults = (snap) => {
     if (!landingResultsBox)
@@ -1259,8 +1195,7 @@ function createInlineControls(ctx, options) {
     }
     landingResultsBox.style.display = "flex";
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
-    const items = filterBrowseItems(toBrowseItems(snap.characters, []), tagsById, {
-      entityKind: "character",
+    const items = filterBrowseItems(toBrowseItems(snap.characters), tagsById, {
       tagFilterMode: "all",
       selectedTagIds: Array.from(landingSelectedTagIds),
       searchQuery: ""
@@ -1284,6 +1219,27 @@ function createInlineControls(ctx, options) {
       }, "Show more")));
     }
   };
+  const landingTagList = new TagListWidget({
+    onToggleTag: (tagId) => {
+      if (landingSelectedTagIds.has(tagId)) {
+        landingSelectedTagIds.delete(tagId);
+      } else {
+        landingSelectedTagIds.add(tagId);
+      }
+      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
+      renderLandingTagList();
+    },
+    onManageTags: options.onOpenCategoryManager,
+    onClearSelection: () => {
+      landingSelectedTagIds.clear();
+      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
+      renderLandingTagList();
+    },
+    onVisibilityChange: () => {
+      if (latestSnapshot)
+        renderLandingResults(latestSnapshot);
+    }
+  });
   const renderLandingTagList = () => {
     if (disposed || !landingContainer)
       return;
@@ -1359,8 +1315,8 @@ function createInlineControls(ctx, options) {
     try {
       inputBarAction = ctx.ui.registerInputBarAction({
         id: "quick-tag-chat",
-        label: "Chat Tags",
-        subtitle: "Add or edit tags for this chat & character",
+        label: "Character Tags",
+        subtitle: "Add or edit tags for this character",
         iconSvg: TAG_ICON_SVG,
         enabled: true
       });
@@ -2076,44 +2032,28 @@ var TAG_MANAGER_CSS = `
 // src/frontend/tag-manager-panel.ts
 var BROWSE_PAGE_SIZE = 40;
 var MANAGE_TAGS_PAGE_SIZE = 50;
-function itemKey(ref) {
-  return `${ref.kind}:${ref.id}`;
-}
-function parseItemKey(key) {
-  const idx = key.indexOf(":");
-  if (idx <= 0)
-    return null;
-  const kind = key.slice(0, idx);
-  const id = key.slice(idx + 1);
-  if ((kind === "character" || kind === "chat") && id) {
-    return { kind, id };
-  }
-  return null;
-}
 
 class TagManagerPanelView {
   root;
   ctx;
   actions;
   activeTab = "browse";
-  entityKind = "all";
   tagFilterMode = "any";
   selectedFilterTagIds = new Set;
   searchQuery = "";
   browseVisibleLimit = BROWSE_PAGE_SIZE;
   manageTagSearch = "";
   manageTagVisibleLimit = MANAGE_TAGS_PAGE_SIZE;
-  selectedItemKeys = new Set;
+  selectedCharIds = new Set;
   bulkTagIds = new Set;
   mergeSourceIds = new Set;
   mergeTargetId = "";
   cleanupDeleteUnused = true;
   cleanupMergeDuplicates = true;
-  cleanupPruneChats = true;
   snapshot = null;
   statusMessage = null;
   activeItemModal = null;
-  activeItemModalTarget = null;
+  activeItemModalCharId = null;
   activeTagModal = null;
   shell;
   statusArea;
@@ -2177,14 +2117,10 @@ class TagManagerPanelView {
     if (this.mergeTargetId && !validTagIds.has(this.mergeTargetId)) {
       this.mergeTargetId = "";
     }
-    const validItemKeys = new Set;
-    for (const c of snapshot.characters)
-      validItemKeys.add(itemKey({ kind: "character", id: c.id }));
-    for (const c of snapshot.chats)
-      validItemKeys.add(itemKey({ kind: "chat", id: c.id }));
-    for (const key of Array.from(this.selectedItemKeys)) {
-      if (!validItemKeys.has(key))
-        this.selectedItemKeys.delete(key);
+    const validCharIds = new Set(snapshot.characters.map((c) => c.id));
+    for (const id of Array.from(this.selectedCharIds)) {
+      if (!validCharIds.has(id))
+        this.selectedCharIds.delete(id);
     }
     this.renderAll();
     this.refreshItemModal();
@@ -2198,21 +2134,14 @@ class TagManagerPanelView {
   }
   renderStatusAndPermissions() {
     clearChildren(this.statusArea);
-    if (this.snapshot) {
-      const missing = [];
-      if (!this.snapshot.permissions.characters)
-        missing.push("characters");
-      if (!this.snapshot.permissions.chats)
-        missing.push("chats");
-      if (missing.length > 0) {
-        this.statusArea.appendChild(el("div", { className: "ltm-banner" }, el("span", null, `Permissions needed: ${missing.join(", ")}`), el("button", {
-          type: "button",
-          className: "ltm-btn ltm-btn-primary ltm-btn-sm",
-          onClick: () => {
-            this.actions.onRequestPermissions(missing);
-          }
-        }, "Grant Permissions")));
-      }
+    if (this.snapshot && !this.snapshot.permissions.characters) {
+      this.statusArea.appendChild(el("div", { className: "ltm-banner" }, el("span", null, "Permissions needed: characters"), el("button", {
+        type: "button",
+        className: "ltm-btn ltm-btn-primary ltm-btn-sm",
+        onClick: () => {
+          this.actions.onRequestPermissions(["characters"]);
+        }
+      }, "Grant Permissions")));
     }
     if (this.statusMessage) {
       this.statusArea.appendChild(el("div", {
@@ -2226,7 +2155,7 @@ class TagManagerPanelView {
     clearChildren(this.bodyArea);
     this.browseListArea = null;
     this.bulkBarArea = null;
-    const cleanupIssueCount = this.snapshot ? this.snapshot.cleanupReport.unusedTagIds.length + this.snapshot.cleanupReport.duplicateGroups.length + this.snapshot.cleanupReport.orphanedChatIds.length : 0;
+    const cleanupIssueCount = this.snapshot ? this.snapshot.cleanupReport.unusedTagIds.length + this.snapshot.cleanupReport.duplicateGroups.length : 0;
     const header = el("div", { className: "ltm-header" }, el("div", { className: "ltm-tabs", role: "tablist", ariaLabel: "Tag Manager views" }, el("button", {
       type: "button",
       role: "tab",
@@ -2254,7 +2183,7 @@ class TagManagerPanelView {
     }, "Categories"), el("button", {
       type: "button",
       className: "ltm-btn ltm-btn-sm",
-      title: "Refresh characters, chats, and tags",
+      title: "Refresh characters and tags",
       onClick: () => {
         this.actions.onRefresh();
       }
@@ -2271,10 +2200,9 @@ class TagManagerPanelView {
     }
   }
   getFilteredItems(snap) {
-    const allItems = toBrowseItems(snap.characters, snap.chats);
+    const allItems = toBrowseItems(snap.characters);
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
     return filterBrowseItems(allItems, tagsById, {
-      entityKind: this.entityKind,
       tagFilterMode: this.tagFilterMode,
       selectedTagIds: Array.from(this.selectedFilterTagIds),
       searchQuery: this.searchQuery
@@ -2282,18 +2210,7 @@ class TagManagerPanelView {
   }
   renderBrowseView(snap) {
     const controlsCard = el("div", { className: "ltm-card" });
-    const entityTabs = el("div", { className: "ltm-row-between" }, el("div", { className: "ltm-filter-pills" }, ...["all", "character", "chat"].map((kind) => {
-      const label = kind === "all" ? `All (${snap.characters.length + snap.chats.length})` : kind === "character" ? `Characters (${snap.characters.length})` : `Chats (${snap.chats.length})`;
-      return el("button", {
-        type: "button",
-        className: `ltm-chip-btn ${this.entityKind === kind ? "is-selected" : ""}`,
-        onClick: () => {
-          this.entityKind = kind;
-          this.browseVisibleLimit = BROWSE_PAGE_SIZE;
-          this.renderAll();
-        }
-      }, label);
-    })), el("select", {
+    const topControls = el("div", { className: "ltm-row-between" }, el("span", { className: "ltm-item-subtitle" }, `${snap.characters.length} character(s) · ${snap.tags.length} tag(s)`), el("select", {
       className: "ltm-select",
       ariaLabel: "Tag filter mode",
       style: { width: "auto", minWidth: "122px", minHeight: "30px", fontSize: "12px" },
@@ -2305,12 +2222,12 @@ class TagManagerPanelView {
         this.updateBrowseDynamicRegions();
       }
     }, el("option", { value: "any" }, "Match: Any tag"), el("option", { value: "all" }, "Match: All tags"), el("option", { value: "untagged" }, "Untagged only")));
-    controlsCard.appendChild(entityTabs);
+    controlsCard.appendChild(topControls);
     const searchInput = el("input", {
       type: "search",
       className: "ltm-input",
-      placeholder: "Search characters, chats, or tag names...",
-      ariaLabel: "Search characters, chats, or tags",
+      placeholder: "Search characters or tag names...",
+      ariaLabel: "Search characters or tags",
       value: this.searchQuery,
       onInput: (e) => {
         this.searchQuery = e.target.value;
@@ -2342,27 +2259,27 @@ class TagManagerPanelView {
     const filtered = this.getFilteredItems(snap);
     clearChildren(this.bulkBarArea);
     const bulkWrap = el("div", {
-      className: this.selectedItemKeys.size > 0 ? "ltm-bulk-bar" : "ltm-row-between"
+      className: this.selectedCharIds.size > 0 ? "ltm-bulk-bar" : "ltm-row-between"
     });
-    const selectionControls = el("div", { className: "ltm-row" }, el("span", { className: "ltm-item-subtitle" }, this.selectedItemKeys.size > 0 ? `${this.selectedItemKeys.size} selected · ${filtered.length} shown` : `${filtered.length} item(s) shown`), filtered.length > 0 ? el("button", {
+    const selectionControls = el("div", { className: "ltm-row" }, el("span", { className: "ltm-item-subtitle" }, this.selectedCharIds.size > 0 ? `${this.selectedCharIds.size} selected · ${filtered.length} matching` : `${filtered.length} character(s) shown`), filtered.length > 0 ? el("button", {
       type: "button",
       className: "ltm-btn ltm-btn-sm",
       onClick: () => {
         for (const item of filtered) {
-          this.selectedItemKeys.add(itemKey({ kind: item.kind, id: item.id }));
+          this.selectedCharIds.add(item.id);
         }
         this.updateBrowseDynamicRegions();
       }
-    }, "Select Visible") : null, this.selectedItemKeys.size > 0 ? el("button", {
+    }, "Select Visible") : null, this.selectedCharIds.size > 0 ? el("button", {
       type: "button",
       className: "ltm-btn ltm-btn-sm",
       onClick: () => {
-        this.selectedItemKeys.clear();
+        this.selectedCharIds.clear();
         this.updateBrowseDynamicRegions();
       }
     }, "Clear Selection") : null);
     bulkWrap.appendChild(selectionControls);
-    if (this.selectedItemKeys.size > 0) {
+    if (this.selectedCharIds.size > 0) {
       const bulkTagRow = el("div", { className: "ltm-filter-pills ltm-chip-scroll" });
       for (const tag of snap.tags) {
         const active = this.bulkTagIds.has(tag.id);
@@ -2379,7 +2296,10 @@ class TagManagerPanelView {
         }, el("span", { className: "ltm-swatch", style: { backgroundColor: tag.effectiveColor } }), tag.name));
       }
       bulkWrap.appendChild(bulkTagRow);
-      const selectedTargets = Array.from(this.selectedItemKeys).map(parseItemKey).filter((ref) => ref !== null);
+      const selectedTargets = Array.from(this.selectedCharIds).map((id) => ({
+        kind: "character",
+        id
+      }));
       const selectedTagIds = Array.from(this.bulkTagIds);
       bulkWrap.appendChild(el("div", { className: "ltm-row" }, el("button", {
         type: "button",
@@ -2400,8 +2320,8 @@ class TagManagerPanelView {
         className: "ltm-btn ltm-btn-danger ltm-btn-sm",
         onClick: async () => {
           const { confirmed } = await this.ctx.ui.showConfirm({
-            title: "Replace Tags on Selected Items",
-            message: `Replace existing tags on ${selectedTargets.length} item(s) with ${selectedTagIds.length} selected tag(s)?`,
+            title: "Replace Tags on Selected Characters",
+            message: `Replace existing tags on ${selectedTargets.length} character(s) with ${selectedTagIds.length} selected tag(s)?`,
             variant: "warning",
             confirmLabel: "Replace"
           });
@@ -2414,41 +2334,40 @@ class TagManagerPanelView {
     this.bulkBarArea.appendChild(bulkWrap);
     clearChildren(this.browseListArea);
     if (filtered.length === 0) {
-      this.browseListArea.appendChild(el("div", { className: "ltm-empty" }, "No characters or chats match your filters."));
+      this.browseListArea.appendChild(el("div", { className: "ltm-empty" }, "No characters match your filters."));
       return;
     }
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
     const shownItems = filtered.slice(0, this.browseVisibleLimit);
     for (const item of shownItems) {
-      const ref = { kind: item.kind, id: item.id };
-      const key = itemKey(ref);
-      const isChecked = this.selectedItemKeys.has(key);
+      const ref = { kind: "character", id: item.id };
+      const isChecked = this.selectedCharIds.has(item.id);
       const checkbox = el("input", {
         type: "checkbox",
         checked: isChecked,
         ariaLabel: `Select ${item.title}`,
         onChange: () => {
           if (checkbox.checked)
-            this.selectedItemKeys.add(key);
+            this.selectedCharIds.add(item.id);
           else
-            this.selectedItemKeys.delete(key);
+            this.selectedCharIds.delete(item.id);
           this.updateBrowseDynamicRegions();
         }
       });
       const pillsRow = renderGroupedTagPills(item.tagIds, tagsById, snap.categories, snap.settings.dividerSymbol, (tagId) => {
         this.actions.onToggleItemTag(ref, tagId, false);
       });
-      const card = el("article", { className: `ltm-item-card ${isChecked ? "is-selected" : ""}` }, el("div", { className: "ltm-item-head" }, el("div", { className: "ltm-item-title-wrap" }, checkbox, el("div", { style: { minWidth: "0", flex: "1" } }, el("div", { className: "ltm-item-title", title: item.title }, item.title), el("div", { className: "ltm-item-subtitle" }, item.subtitle))), el("div", { className: "ltm-row" }, el("span", { className: "ltm-kind-badge" }, item.kind === "character" ? "Char" : "Chat"), el("button", {
+      const card = el("article", { className: `ltm-item-card ${isChecked ? "is-selected" : ""}` }, el("div", { className: "ltm-item-head" }, el("div", { className: "ltm-item-title-wrap" }, checkbox, el("div", { style: { minWidth: "0", flex: "1" } }, el("div", { className: "ltm-item-title", title: item.title }, item.title))), el("button", {
         type: "button",
         className: "ltm-btn ltm-btn-sm",
         onClick: () => {
-          this.openItemTagModal(ref);
+          this.openItemTagModal(item.id);
         }
-      }, "+ Tag"))), pillsRow);
+      }, "+ Tag")), pillsRow);
       this.browseListArea.appendChild(card);
     }
     if (filtered.length > shownItems.length) {
-      this.browseListArea.appendChild(el("div", { className: "ltm-load-more" }, el("span", { className: "ltm-item-subtitle" }, `Showing ${shownItems.length} of ${filtered.length} matching items`), el("div", { className: "ltm-row" }, el("button", {
+      this.browseListArea.appendChild(el("div", { className: "ltm-load-more" }, el("span", { className: "ltm-item-subtitle" }, `Showing ${shownItems.length} of ${filtered.length} matching characters`), el("div", { className: "ltm-row" }, el("button", {
         type: "button",
         className: "ltm-btn ltm-btn-sm",
         onClick: () => {
@@ -2465,11 +2384,11 @@ class TagManagerPanelView {
       }, "Show all"))));
     }
   }
-  openItemTagModal(ref) {
+  openItemTagModal(charId) {
     this.activeItemModal?.dismiss();
-    this.activeItemModalTarget = ref;
+    this.activeItemModalCharId = charId;
     const modal = this.ctx.ui.showModal({
-      title: ref.kind === "character" ? "Edit Character Tags" : "Edit Chat Tags",
+      title: "Edit Character Tags",
       width: 440,
       maxHeight: 520
     });
@@ -2477,49 +2396,31 @@ class TagManagerPanelView {
     modal.onDismiss(() => {
       if (this.activeItemModal === modal) {
         this.activeItemModal = null;
-        this.activeItemModalTarget = null;
+        this.activeItemModalCharId = null;
       }
     });
     this.refreshItemModal();
   }
   refreshItemModal() {
-    if (!this.activeItemModal || !this.activeItemModalTarget || !this.snapshot)
+    if (!this.activeItemModal || !this.activeItemModalCharId || !this.snapshot)
       return;
     const root = this.activeItemModal.root;
     clearChildren(root);
     root.className = "ltm-modal";
-    const ref = this.activeItemModalTarget;
-    if (ref.kind === "character") {
-      const char = this.snapshot.characters.find((c) => c.id === ref.id);
-      if (!char) {
-        root.appendChild(el("div", { className: "ltm-empty" }, "Character no longer exists."));
-        return;
-      }
-      root.appendChild(buildTargetTagSection({
-        title: char.name,
-        subtitle: "Character Card",
-        target: ref,
-        assignedTagIds: char.tagIds,
-        tags: this.snapshot.tags,
-        onToggleTag: this.actions.onToggleItemTag,
-        onCreateAndAssign: this.actions.onCreateAndAssign
-      }));
-    } else {
-      const chat = this.snapshot.chats.find((c) => c.id === ref.id);
-      if (!chat) {
-        root.appendChild(el("div", { className: "ltm-empty" }, "Chat no longer exists."));
-        return;
-      }
-      root.appendChild(buildTargetTagSection({
-        title: chat.name || "Untitled Chat",
-        subtitle: chat.characterName ? `Chat · ${chat.characterName}` : "Chat Session",
-        target: ref,
-        assignedTagIds: chat.tagIds,
-        tags: this.snapshot.tags,
-        onToggleTag: this.actions.onToggleItemTag,
-        onCreateAndAssign: this.actions.onCreateAndAssign
-      }));
+    const char = this.snapshot.characters.find((c) => c.id === this.activeItemModalCharId);
+    if (!char) {
+      root.appendChild(el("div", { className: "ltm-empty" }, "Character no longer exists."));
+      return;
     }
+    root.appendChild(buildTargetTagSection({
+      title: char.name,
+      subtitle: "Character Card",
+      target: { kind: "character", id: char.id },
+      assignedTagIds: char.tagIds,
+      tags: this.snapshot.tags,
+      onToggleTag: this.actions.onToggleItemTag,
+      onCreateAndAssign: this.actions.onCreateAndAssign
+    }));
   }
   renderManageView(snap) {
     const categoriesById = new Map(snap.categories.map((c) => [c.id, c]));
@@ -2623,9 +2524,9 @@ class TagManagerPanelView {
       }
       const shownTags = matchingTags.slice(0, this.manageTagVisibleLimit);
       for (const tag of shownTags) {
-        const usage = snap.usageByTagId[tag.id] ?? { characters: 0, chats: 0, total: 0 };
+        const usage = snap.usageByTagId[tag.id] ?? { characters: 0, total: 0 };
         const catName = tag.categoryId ? categoriesById.get(tag.categoryId)?.name : null;
-        directoryList.appendChild(el("div", { className: "ltm-item-card" }, el("div", { className: "ltm-row-between" }, el("div", { className: "ltm-row", style: { minWidth: "0", flex: "1" } }, createTagPill(tag, null), catName ? el("span", { className: "ltm-kind-badge" }, catName) : null, el("span", { className: "ltm-item-subtitle" }, `${usage.characters} char · ${usage.chats} chat`)), el("div", { className: "ltm-row" }, el("button", {
+        directoryList.appendChild(el("div", { className: "ltm-item-card" }, el("div", { className: "ltm-row-between" }, el("div", { className: "ltm-row", style: { minWidth: "0", flex: "1" } }, createTagPill(tag, null), catName ? el("span", { className: "ltm-kind-badge" }, catName) : null, el("span", { className: "ltm-item-subtitle" }, `${usage.characters} character(s)`)), el("div", { className: "ltm-row" }, el("button", {
           type: "button",
           className: "ltm-btn ltm-btn-sm",
           onClick: () => {
@@ -2648,7 +2549,7 @@ class TagManagerPanelView {
           onClick: async () => {
             const { confirmed } = await this.ctx.ui.showConfirm({
               title: `Delete "${tag.name}"`,
-              message: `Remove "${tag.name}" from ${usage.characters} character(s) and ${usage.chats} chat(s)?`,
+              message: `Remove "${tag.name}" from ${usage.characters} character(s)?`,
               variant: "danger",
               confirmLabel: "Delete Tag"
             });
@@ -2740,7 +2641,7 @@ class TagManagerPanelView {
       }, `Merge ${this.mergeSourceIds.size} Tag(s)`));
       this.bodyArea.appendChild(mergeCard);
     }
-    const { unusedTagIds, duplicateGroups, orphanedChatIds } = snap.cleanupReport;
+    const { unusedTagIds, duplicateGroups } = snap.cleanupReport;
     const makeToggle = (label, checked, onChange) => {
       const input = el("input", {
         type: "checkbox",
@@ -2760,8 +2661,6 @@ class TagManagerPanelView {
       this.cleanupDeleteUnused = v;
     }), makeToggle(`Merge case-duplicate tags (${duplicateGroups.length} group(s))`, this.cleanupMergeDuplicates, (v) => {
       this.cleanupMergeDuplicates = v;
-    }), makeToggle(`Prune deleted chat records (${orphanedChatIds.length} orphaned)`, this.cleanupPruneChats, (v) => {
-      this.cleanupPruneChats = v;
     }), el("button", {
       type: "button",
       className: "ltm-btn ltm-btn-sm",
@@ -2775,8 +2674,7 @@ class TagManagerPanelView {
         if (confirmed) {
           await this.actions.onCleanupTags({
             deleteUnused: this.cleanupDeleteUnused,
-            mergeCaseDuplicates: this.cleanupMergeDuplicates,
-            pruneOrphanedChats: this.cleanupPruneChats
+            mergeCaseDuplicates: this.cleanupMergeDuplicates
           });
         }
       }
@@ -2788,9 +2686,7 @@ class TagManagerPanelView {
           dividerSymbol: sanitizeDividerSymbol(dividerSettingInput.value)
         });
       }
-    }, "Apply"))), makeToggle("Inherit chat tags when a chat is forked", snap.settings.inheritTagsOnFork, (v) => {
-      this.actions.onUpdateSettings({ inheritTagsOnFork: v });
-    }));
+    }, "Apply"))));
     this.bodyArea.appendChild(cleanupCard);
   }
   openEditTagModal(tag, snap) {
@@ -2892,7 +2788,8 @@ class TagManagerPanelView {
 }
 
 // src/frontend/app.ts
-var REQUEST_TIMEOUT_MS = 90000;
+var REQUEST_TIMEOUT_MS = 120000;
+var STARTUP_RETRY_DELAY_MS = 3500;
 function isBackendMessage(payload) {
   return typeof payload === "object" && payload !== null && "type" in payload && typeof payload.type === "string" && payload.type.startsWith("ltm:");
 }
@@ -2906,7 +2803,13 @@ function initTagManagerFrontend(ctx) {
   let latestSnapshot = null;
   let latestRevision = 0;
   let inFlightSnapshotPromise = null;
+  let startupRetryTimer = null;
+  let backendReadySeen = false;
   disposers.add(() => {
+    if (startupRetryTimer) {
+      clearTimeout(startupRetryTimer);
+      startupRetryTimer = null;
+    }
     for (const req of pending.values()) {
       clearTimeout(req.timer);
       req.reject(new Error("Tag Manager unloaded."));
@@ -2919,17 +2822,17 @@ function initTagManagerFrontend(ctx) {
     title: "Tag Manager",
     shortName: "Tags",
     headerTitle: "Tag Manager",
-    description: "Organize characters and chats with colored tags, filters, and bulk tools.",
-    keywords: ["tags", "organize", "filter", "characters", "chats", "bulk", "cleanup"],
+    description: "Organize characters with colored tags, ordered categories, and bulk tools.",
+    keywords: ["tags", "organize", "filter", "characters", "categories", "bulk"],
     iconSvg: TAG_ICON_SVG,
     guide: {
       title: "Tag Manager Guide",
       markdown: [
         "### Tag Manager",
-        "- **Browse & Filter:** Filter characters and chats by tag (`Any`, `All`, or `Untagged`) and search by name.",
-        "- **Bulk Actions:** Select multiple items to add, remove, or replace tags in one operation.",
-        "- **Manage Tags:** Create colored tags, edit descriptions, merge duplicates, and clean up unused tags or deleted chat links.",
-        "- **Quick Tag:** Use the `Tags` pill in the chat header, the `Tags` tab in the Character Editor, or the Command Palette."
+        "- **Browse & Filter:** Filter characters by tag (`Any`, `All`, or `Untagged`) and search by name.",
+        "- **Categories & Card Order:** Sort tags into ordered categories with custom divider symbols. Character cards automatically sync in category order.",
+        "- **Bulk Actions:** Select multiple characters to add, remove, or replace tags in one operation.",
+        "- **Quick Tag:** Use **Character Tags** in the chat input Extras menu, the `Tags` tab in the Character Editor, or the Command Palette."
       ].join(`
 `)
     }
@@ -2962,6 +2865,10 @@ function initTagManagerFrontend(ctx) {
     if (!force && snapshot.revision < latestRevision) {
       return;
     }
+    if (startupRetryTimer) {
+      clearTimeout(startupRetryTimer);
+      startupRetryTimer = null;
+    }
     latestRevision = snapshot.revision;
     latestSnapshot = snapshot;
     if (clearStatus) {
@@ -2976,13 +2883,13 @@ function initTagManagerFrontend(ctx) {
   const updateTabBadge = () => {
     if (disposers.isDisposed)
       return;
-    const { chatId } = ctx.getActiveChat();
-    if (!chatId || !latestSnapshot) {
+    const { characterId } = ctx.getActiveChat();
+    if (!characterId || !latestSnapshot) {
       drawerTab.setBadge(null);
       return;
     }
-    const chat = latestSnapshot.chats.find((c) => c.id === chatId);
-    const count = chat?.tagIds.length ?? 0;
+    const char = latestSnapshot.characters.find((c) => c.id === characterId);
+    const count = char?.tagIds.length ?? 0;
     drawerTab.setBadge(count > 0 ? String(count) : null);
   };
   const runAction = async (build) => {
@@ -3068,9 +2975,9 @@ function initTagManagerFrontend(ctx) {
       return;
     try {
       await ctx.permissions.request(missing, {
-        reason: "Tag Manager needs access to list and update tags on your characters and chats."
+        reason: "Tag Manager needs access to list and update tags on your characters."
       });
-      await runAction((requestId) => ({ type: "ltm:get_snapshot", requestId }));
+      await fetchSnapshot(true);
     } catch (error) {
       if (!disposers.isDisposed) {
         panel.setStatus(error instanceof Error ? error.message : "Permission request declined.", true);
@@ -3151,12 +3058,10 @@ function initTagManagerFrontend(ctx) {
     onRequestPermissions: handleRequestPermissions
   });
   disposers.add(() => quickModal.close());
-  const openQuickTag = (overrideChatId, overrideCharacterId) => {
+  const openQuickTag = (overrideCharacterId) => {
     const active = ctx.getActiveChat();
-    const chatId = overrideChatId !== undefined ? overrideChatId : active.chatId;
     const characterId = overrideCharacterId !== undefined ? overrideCharacterId : active.characterId;
     quickModal.open({
-      chatId,
       characterId,
       getSnapshot: () => latestSnapshot
     });
@@ -3172,6 +3077,14 @@ function initTagManagerFrontend(ctx) {
   disposers.add(ctx.onBackendMessage((payload) => {
     if (disposers.isDisposed || !isBackendMessage(payload))
       return;
+    if (payload.type === "ltm:backend_ready") {
+      backendReadySeen = true;
+      if (!latestSnapshot) {
+        inFlightSnapshotPromise = null;
+        fetchSnapshot(false);
+      }
+      return;
+    }
     if ("requestId" in payload && payload.requestId) {
       const req = pending.get(payload.requestId);
       if (req) {
@@ -3191,7 +3104,7 @@ function initTagManagerFrontend(ctx) {
       } else if (payload.command === "open_category_manager") {
         categoryModal.open(latestSnapshot);
       } else if (payload.command === "open_quick_tag") {
-        openQuickTag(payload.chatId, payload.characterId);
+        openQuickTag(payload.characterId);
       }
     }
   }));
@@ -3203,13 +3116,9 @@ function initTagManagerFrontend(ctx) {
   disposers.add(ctx.events.on("CHAT_SWITCHED", () => {
     inlineControls.refreshActiveContext();
     updateTabBadge();
-    const { chatId, characterId } = ctx.getActiveChat();
-    if (latestSnapshot) {
-      const missingChat = chatId && !latestSnapshot.chats.some((c) => c.id === chatId);
-      const missingChar = characterId && !latestSnapshot.characters.some((c) => c.id === characterId);
-      if (missingChat || missingChar) {
-        fetchSnapshot(true);
-      }
+    const { characterId } = ctx.getActiveChat();
+    if (latestSnapshot && characterId && !latestSnapshot.characters.some((c) => c.id === characterId)) {
+      fetchSnapshot(true);
     }
   }));
   disposers.add(ctx.events.on("CHAT_CHANGED", () => {
@@ -3238,6 +3147,13 @@ function initTagManagerFrontend(ctx) {
     ctx.onTeardown(teardown);
   }
   fetchSnapshot(false);
+  startupRetryTimer = setTimeout(() => {
+    startupRetryTimer = null;
+    if (!disposers.isDisposed && !latestSnapshot && !backendReadySeen) {
+      inFlightSnapshotPromise = null;
+      fetchSnapshot(false);
+    }
+  }, STARTUP_RETRY_DELAY_MS);
   return teardown;
 }
 

@@ -1,12 +1,9 @@
 import type {
-  EntityFilterKind,
-  ItemEntityType,
   TagCategory,
   TagCleanupReport,
   TagDefinition,
   TagFilterMode,
   TaggedCharacterSummary,
-  TaggedChatSummary,
   TagUsageCounts,
 } from './protocol.js';
 
@@ -124,7 +121,6 @@ export interface TagGroup<T = TagDefinition> {
 /**
  * Group tags into non-empty category buckets in canonical category order
  * (with Uncategorized last), alphabetized within each bucket.
- * Used to render divider symbols between groups without category headers.
  */
 export function groupTagsByCategory<
   T extends { id: string; name: string; categoryId: string | null },
@@ -146,17 +142,6 @@ export function groupTagsByCategory<
   }
 
   return groups;
-}
-
-export function sortTagIdsByCategory(
-  tagIds: readonly string[],
-  tagsById: ReadonlyMap<string, TagDefinition>,
-  categories: readonly TagCategory[],
-): string[] {
-  const resolved = dedupeStrings(tagIds)
-    .map((id) => tagsById.get(id))
-    .filter((t): t is TagDefinition => Boolean(t));
-  return sortTagsByCategory(resolved, categories).map((t) => t.id);
 }
 
 export function sortTagNamesByCategory(
@@ -214,44 +199,26 @@ export function dedupeTagNamesCaseInsensitive(names: readonly string[]): string[
 }
 
 export interface BrowseItem {
-  kind: ItemEntityType;
   id: string;
   title: string;
-  subtitle: string;
-  avatarUrl: string | null;
   tagIds: string[];
   updatedAt: number;
 }
 
 export function toBrowseItems(
   characters: readonly TaggedCharacterSummary[],
-  chats: readonly TaggedChatSummary[],
 ): BrowseItem[] {
-  const charItems: BrowseItem[] = characters.map((c) => ({
-    kind: 'character',
-    id: c.id,
-    title: c.name,
-    subtitle: 'Character',
-    avatarUrl: c.avatarUrl,
-    tagIds: c.tagIds,
-    updatedAt: c.updatedAt,
-  }));
-
-  const chatItems: BrowseItem[] = chats.map((chat) => ({
-    kind: 'chat',
-    id: chat.id,
-    title: chat.name || 'Untitled Chat',
-    subtitle: chat.characterName ? `Chat · ${chat.characterName}` : 'Chat',
-    avatarUrl: null,
-    tagIds: chat.tagIds,
-    updatedAt: chat.updatedAt,
-  }));
-
-  return [...charItems, ...chatItems].sort((a, b) => b.updatedAt - a.updatedAt);
+  return characters
+    .map((c) => ({
+      id: c.id,
+      title: c.name,
+      tagIds: c.tagIds,
+      updatedAt: c.updatedAt,
+    }))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export interface BrowseFilterCriteria {
-  entityKind: EntityFilterKind;
   tagFilterMode: TagFilterMode;
   selectedTagIds: readonly string[];
   searchQuery: string;
@@ -266,10 +233,6 @@ export function filterBrowseItems(
   const selectedIds = criteria.selectedTagIds;
 
   return items.filter((item) => {
-    if (criteria.entityKind !== 'all' && item.kind !== criteria.entityKind) {
-      return false;
-    }
-
     if (criteria.tagFilterMode === 'untagged') {
       if (item.tagIds.length > 0) return false;
     } else if (selectedIds.length > 0) {
@@ -292,12 +255,11 @@ export function filterBrowseItems(
 
     if (query.length > 0) {
       const titleMatch = item.title.toLowerCase().includes(query);
-      const subtitleMatch = item.subtitle.toLowerCase().includes(query);
       const tagMatch = item.tagIds.some((tagId) => {
         const tag = tagsById.get(tagId);
         return tag ? tag.name.toLowerCase().includes(query) : false;
       });
-      if (!titleMatch && !subtitleMatch && !tagMatch) {
+      if (!titleMatch && !tagMatch) {
         return false;
       }
     }
@@ -309,11 +271,10 @@ export function filterBrowseItems(
 export function computeUsageByTagId(
   tags: readonly TagDefinition[],
   characters: readonly TaggedCharacterSummary[],
-  chats: readonly TaggedChatSummary[],
 ): Record<string, TagUsageCounts> {
   const usage: Record<string, TagUsageCounts> = {};
   for (const tag of tags) {
-    usage[tag.id] = { characters: 0, chats: 0, total: 0 };
+    usage[tag.id] = { characters: 0, total: 0 };
   }
 
   for (const char of characters) {
@@ -326,25 +287,12 @@ export function computeUsageByTagId(
     }
   }
 
-  for (const chat of chats) {
-    for (const tagId of new Set(chat.tagIds)) {
-      const entry = usage[tagId];
-      if (entry) {
-        entry.chats += 1;
-        entry.total += 1;
-      }
-    }
-  }
-
   return usage;
 }
 
 export function computeCleanupReport(
   tags: readonly TagDefinition[],
   usageByTagId: Record<string, TagUsageCounts>,
-  storedChatIds: readonly string[],
-  liveChatIds: ReadonlySet<string>,
-  chatsKnown: boolean,
 ): TagCleanupReport {
   const unusedTagIds = tags
     .filter((tag) => (usageByTagId[tag.id]?.total ?? 0) === 0)
@@ -366,14 +314,9 @@ export function computeCleanupReport(
     }
   }
 
-  const orphanedChatIds = chatsKnown
-    ? storedChatIds.filter((chatId) => !liveChatIds.has(chatId))
-    : [];
-
   return {
     unusedTagIds,
     duplicateGroups,
-    orphanedChatIds,
   };
 }
 

@@ -5,10 +5,9 @@
   "author": "Lumiverse Community",
   "github": "https://github.com/lumiverse-community/lumiverse-tag-manager",
   "homepage": "https://github.com/lumiverse-community/lumiverse-tag-manager",
-  "description": "Organize characters and chats with colored tags, bulk tagging, merge and cleanup tools, tag filtering, and inline quick-tag controls.",
+  "description": "Organize Lumiverse characters with colored tags, ordered tag categories, descriptions, bulk tagging, and quick-tag controls.",
   "permissions": [
-    "characters",
-    "chats"
+    "characters"
   ],
   "entry_backend": "dist/backend.js",
   "entry_frontend": "dist/frontend.js",

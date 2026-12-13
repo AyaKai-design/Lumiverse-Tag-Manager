@@ -3,7 +3,6 @@ import type {
   TagCategory,
   TagDefinition,
   TaggedCharacterSummary,
-  TaggedChatSummary,
 } from '../src/shared/protocol.js';
 import {
   cleanTagDisplayName,
@@ -32,7 +31,7 @@ describe('tags-utils', () => {
     expect(getContrastingTextColor('#111827')).toBe('#ffffff');
   });
 
-  test('filters items by entityKind, ANY/ALL/UNTAGGED, and searchQuery', () => {
+  test('filters characters by ANY/ALL/UNTAGGED and searchQuery', () => {
     const tags: TagDefinition[] = [
       { id: 't1', name: 'Fantasy', color: '#6366f1', effectiveColor: '#6366f1', categoryId: null, description: '', createdAt: 1, updatedAt: 1 },
       { id: 't2', name: 'Cozy', color: '#10b981', effectiveColor: '#10b981', categoryId: null, description: '', createdAt: 2, updatedAt: 2 },
@@ -40,28 +39,23 @@ describe('tags-utils', () => {
     const tagsById = new Map(tags.map((t) => [t.id, t]));
 
     const chars: TaggedCharacterSummary[] = [
-      { id: 'c1', name: 'Aria', avatarUrl: null, tags: ['Fantasy', 'Cozy'], tagIds: ['t1', 't2'], updatedAt: 100 },
-      { id: 'c2', name: 'Bram', avatarUrl: null, tags: ['Fantasy'], tagIds: ['t1'], updatedAt: 90 },
-      { id: 'c3', name: 'Cyra', avatarUrl: null, tags: [], tagIds: [], updatedAt: 80 },
-    ];
-    const chats: TaggedChatSummary[] = [
-      { id: 'ch1', characterId: 'c1', characterName: 'Aria', name: 'Tavern Night', tagIds: ['t2'], updatedAt: 110 },
+      { id: 'c1', name: 'Aria', tagIds: ['t1', 't2'], updatedAt: 100 },
+      { id: 'c2', name: 'Bram', tagIds: ['t1'], updatedAt: 90 },
+      { id: 'c3', name: 'Cyra', tagIds: [], updatedAt: 80 },
     ];
 
-    const items = toBrowseItems(chars, chats);
+    const items = toBrowseItems(chars);
 
     expect(
       filterBrowseItems(items, tagsById, {
-        entityKind: 'all',
         tagFilterMode: 'any',
         selectedTagIds: ['t1', 't2'],
         searchQuery: '',
       }).map((i) => i.id),
-    ).toEqual(['ch1', 'c1', 'c2']);
+    ).toEqual(['c1', 'c2']);
 
     expect(
       filterBrowseItems(items, tagsById, {
-        entityKind: 'all',
         tagFilterMode: 'all',
         selectedTagIds: ['t1', 't2'],
         searchQuery: '',
@@ -70,7 +64,6 @@ describe('tags-utils', () => {
 
     expect(
       filterBrowseItems(items, tagsById, {
-        entityKind: 'all',
         tagFilterMode: 'untagged',
         selectedTagIds: [],
         searchQuery: '',
@@ -79,12 +72,11 @@ describe('tags-utils', () => {
 
     expect(
       filterBrowseItems(items, tagsById, {
-        entityKind: 'chat',
         tagFilterMode: 'any',
         selectedTagIds: [],
-        searchQuery: 'aria',
+        searchQuery: 'cozy',
       }).map((i) => i.id),
-    ).toEqual(['ch1']);
+    ).toEqual(['c1']);
   });
 
   test('computes usage counts and cleanup report', () => {
@@ -94,26 +86,16 @@ describe('tags-utils', () => {
       { id: 't3', name: 'Unused', color: '#10b981', effectiveColor: '#10b981', categoryId: null, description: '', createdAt: 3, updatedAt: 3 },
     ];
     const chars: TaggedCharacterSummary[] = [
-      { id: 'c1', name: 'Aria', avatarUrl: null, tags: ['Hero'], tagIds: ['t1'], updatedAt: 100 },
-    ];
-    const chats: TaggedChatSummary[] = [
-      { id: 'ch1', characterId: 'c1', characterName: 'Aria', name: 'Session', tagIds: ['t1'], updatedAt: 100 },
+      { id: 'c1', name: 'Aria', tagIds: ['t1'], updatedAt: 100 },
     ];
 
-    const usage = computeUsageByTagId(tags, chars, chats);
-    expect(usage.t1).toEqual({ characters: 1, chats: 1, total: 2 });
-    expect(usage.t3).toEqual({ characters: 0, chats: 0, total: 0 });
+    const usage = computeUsageByTagId(tags, chars);
+    expect(usage.t1).toEqual({ characters: 1, total: 1 });
+    expect(usage.t3).toEqual({ characters: 0, total: 0 });
 
-    const report = computeCleanupReport(
-      tags,
-      usage,
-      ['ch1', 'ch-deleted'],
-      new Set(['ch1']),
-      true,
-    );
+    const report = computeCleanupReport(tags, usage);
     expect(report.unusedTagIds).toEqual(['t2', 't3']);
     expect(report.duplicateGroups).toEqual([{ normalizedName: 'hero', tagIds: ['t1', 't2'] }]);
-    expect(report.orphanedChatIds).toEqual(['ch-deleted']);
   });
 
   test('sorts and groups tags by category order and resolves inherited colors', () => {

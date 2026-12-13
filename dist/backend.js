@@ -57,10 +57,6 @@ function sortTagsByCategory(tags, categories) {
     return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
   });
 }
-function sortTagIdsByCategory(tagIds, tagsById, categories) {
-  const resolved = dedupeStrings(tagIds).map((id) => tagsById.get(id)).filter((t) => Boolean(t));
-  return sortTagsByCategory(resolved, categories).map((t) => t.id);
-}
 function sortTagNamesByCategory(names, tagByNormName, categories) {
   const cleanNames = dedupeTagNamesCaseInsensitive(names);
   const orderByCategoryId = new Map;
@@ -103,10 +99,10 @@ function dedupeTagNamesCaseInsensitive(names) {
   }
   return out;
 }
-function computeUsageByTagId(tags, characters, chats) {
+function computeUsageByTagId(tags, characters) {
   const usage = {};
   for (const tag of tags) {
-    usage[tag.id] = { characters: 0, chats: 0, total: 0 };
+    usage[tag.id] = { characters: 0, total: 0 };
   }
   for (const char of characters) {
     for (const tagId of new Set(char.tagIds)) {
@@ -117,18 +113,9 @@ function computeUsageByTagId(tags, characters, chats) {
       }
     }
   }
-  for (const chat of chats) {
-    for (const tagId of new Set(chat.tagIds)) {
-      const entry = usage[tagId];
-      if (entry) {
-        entry.chats += 1;
-        entry.total += 1;
-      }
-    }
-  }
   return usage;
 }
-function computeCleanupReport(tags, usageByTagId, storedChatIds, liveChatIds, chatsKnown) {
+function computeCleanupReport(tags, usageByTagId) {
   const unusedTagIds = tags.filter((tag) => (usageByTagId[tag.id]?.total ?? 0) === 0).map((tag) => tag.id);
   const byNormalized = new Map;
   for (const tag of tags) {
@@ -145,21 +132,19 @@ function computeCleanupReport(tags, usageByTagId, storedChatIds, liveChatIds, ch
       duplicateGroups.push({ normalizedName, tagIds });
     }
   }
-  const orphanedChatIds = chatsKnown ? storedChatIds.filter((chatId) => !liveChatIds.has(chatId)) : [];
   return {
     unusedTagIds,
-    duplicateGroups,
-    orphanedChatIds
+    duplicateGroups
   };
 }
 
 // src/backend/tag-store.ts
 var STORE_PATH = "tag-manager-store.json";
-var PAGE_SIZE = 500;
-var PAGE_CONCURRENCY = 4;
-var UPDATE_CONCURRENCY = 8;
-var CACHE_TTL_MS = 60000;
-var RPC_TIMEOUT_MS = 25000;
+var PAGE_SIZE = 50;
+var PAGE_CONCURRENCY = 2;
+var UPDATE_CONCURRENCY = 6;
+var CACHE_TTL_MS = 120000;
+var RPC_TIMEOUT_MS = 30000;
 var SELF_EVENT_TAIL_MS = 2000;
 function withTimeout(promise, ms, label) {
   return new Promise((resolve, reject) => {
@@ -176,30 +161,23 @@ function withTimeout(promise, ms, label) {
   });
 }
 var DEFAULT_SETTINGS = {
-  inheritTagsOnFork: true,
   dividerSymbol: DEFAULT_DIVIDER_SYMBOL
 };
 function createEmptyStore() {
   return {
-    version: 2,
+    version: 3,
     revision: 1,
     categories: [],
     tags: [],
-    chatTags: {},
     settings: { ...DEFAULT_SETTINGS },
     previousLayout: null
   };
 }
 function cloneBackup(store, characters) {
-  const chatTagsCopy = {};
-  for (const [k, v] of Object.entries(store.chatTags)) {
-    chatTagsCopy[k] = [...v];
-  }
   const characterTagsCopy = characters ? Object.fromEntries(characters.map((c) => [c.id, [...c.tags ?? []]])) : undefined;
   return {
     categories: store.categories.map((c) => ({ ...c })),
     tags: store.tags.map((t) => ({ ...t })),
-    chatTags: chatTagsCopy,
     characterTags: characterTagsCopy,
     dividerSymbol: store.settings.dividerSymbol
   };
@@ -214,20 +192,10 @@ function arraysEqual(a, b) {
   return true;
 }
 function toCachedCharacter(c) {
-  const avatar = c.avatar_url && !c.avatar_url.startsWith("data:") ? c.avatar_url : null;
   return {
     id: c.id,
     name: c.name,
     tags: [...c.tags ?? []],
-    avatar_url: avatar,
-    updated_at: c.updated_at
-  };
-}
-function toCachedChat(c) {
-  return {
-    id: c.id,
-    character_id: c.character_id,
-    name: c.name,
     updated_at: c.updated_at
   };
 }
@@ -255,44 +223,12 @@ class TagStoreService {
     }
     return false;
   }
-  async updateCharacterTags(charId, tags, userId) {
-    const key = userId ?? "__default__";
-    this.activeCharUpdates.set(key, (this.activeCharUpdates.get(key) ?? 0) + 1);
-    try {
-      const updated = await withTimeout(this.spindle.characters.update(charId, { tags }, userId), RPC_TIMEOUT_MS, "Character tag update");
-      const cached = toCachedCharacter(updated);
-      this.upsertCachedCharacter(cached, userId);
-      return cached;
-    } finally {
-      const nextCount = Math.max(0, (this.activeCharUpdates.get(key) ?? 1) - 1);
-      this.activeCharUpdates.set(key, nextCount);
-      this.suppressCharEventsUntil.set(key, Date.now() + SELF_EVENT_TAIL_MS);
-    }
-  }
-  invalidateCache(userId, kind = "all") {
+  invalidateCache(userId) {
     if (userId === undefined) {
-      if (kind === "all") {
-        this.hostCache.clear();
-        return;
-      }
-      for (const entry2 of this.hostCache.values()) {
-        if (kind === "characters")
-          entry2.charsLoaded = false;
-        if (kind === "chats")
-          entry2.chatsLoaded = false;
-      }
+      this.hostCache.clear();
       return;
     }
-    const entry = this.hostCache.get(userId);
-    if (!entry)
-      return;
-    if (kind === "all") {
-      this.hostCache.delete(userId);
-    } else if (kind === "characters") {
-      entry.charsLoaded = false;
-    } else if (kind === "chats") {
-      entry.chatsLoaded = false;
-    }
+    this.hostCache.delete(userId);
   }
   getOrCreateCache(userId) {
     const key = userId ?? "__default__";
@@ -300,11 +236,8 @@ class TagStoreService {
     if (!entry) {
       entry = {
         characters: [],
-        chats: [],
         charsLoaded: false,
-        chatsLoaded: false,
-        charsFetchedAt: 0,
-        chatsFetchedAt: 0
+        charsFetchedAt: 0
       };
       this.hostCache.set(key, entry);
     }
@@ -319,6 +252,20 @@ class TagStoreService {
       cache.characters[idx] = updated;
     } else {
       cache.characters.push(updated);
+    }
+  }
+  async updateCharacterTags(charId, tags, userId) {
+    const key = userId ?? "__default__";
+    this.activeCharUpdates.set(key, (this.activeCharUpdates.get(key) ?? 0) + 1);
+    try {
+      const updated = await withTimeout(this.spindle.characters.update(charId, { tags }, userId), RPC_TIMEOUT_MS, "Character tag update");
+      const cached = toCachedCharacter(updated);
+      this.upsertCachedCharacter(cached, userId);
+      return cached;
+    } finally {
+      const nextCount = Math.max(0, (this.activeCharUpdates.get(key) ?? 1) - 1);
+      this.activeCharUpdates.set(key, nextCount);
+      this.suppressCharEventsUntil.set(key, Date.now() + SELF_EVENT_TAIL_MS);
     }
   }
   assertUuidCapability() {
@@ -369,38 +316,22 @@ class TagStoreService {
   }
   async readStore(userId) {
     const fallback = createEmptyStore();
-    const raw = this.spindle.userStorage ? await this.spindle.userStorage.getJson(STORE_PATH, {
+    const raw = this.spindle.userStorage ? await withTimeout(this.spindle.userStorage.getJson(STORE_PATH, {
       fallback,
       userId
-    }) : await this.spindle.storage.getJson(STORE_PATH, {
+    }), RPC_TIMEOUT_MS, "Read tag store") : await withTimeout(this.spindle.storage.getJson(STORE_PATH, {
       fallback
-    });
+    }), RPC_TIMEOUT_MS, "Read tag store");
     const categories = Array.isArray(raw?.categories) ? raw.categories.map((c, idx) => this.normalizeStoredCategory(c, idx)).filter((c) => c !== null) : [];
     const validCatIds = new Set(categories.map((c) => c.id));
     const tags = Array.isArray(raw?.tags) ? raw.tags.map((t) => this.normalizeStoredTag(t)).filter((t) => t !== null).map((t) => ({
       ...t,
       categoryId: t.categoryId && validCatIds.has(t.categoryId) ? t.categoryId : null
     })) : [];
-    const chatTags = {};
-    if (raw?.chatTags && typeof raw.chatTags === "object") {
-      for (const [chatId, ids] of Object.entries(raw.chatTags)) {
-        if (Array.isArray(ids)) {
-          chatTags[chatId] = dedupeStrings(ids.filter((id) => typeof id === "string"));
-        }
-      }
-    }
     let previousLayout = null;
     if (raw?.previousLayout && typeof raw.previousLayout === "object") {
       const prevCats = Array.isArray(raw.previousLayout.categories) ? raw.previousLayout.categories.map((c, idx) => this.normalizeStoredCategory(c, idx)).filter((c) => c !== null) : [];
       const prevTags = Array.isArray(raw.previousLayout.tags) ? raw.previousLayout.tags.map((t) => this.normalizeStoredTag(t)).filter((t) => t !== null) : [];
-      const prevChatTags = {};
-      if (raw.previousLayout.chatTags && typeof raw.previousLayout.chatTags === "object") {
-        for (const [chatId, ids] of Object.entries(raw.previousLayout.chatTags)) {
-          if (Array.isArray(ids)) {
-            prevChatTags[chatId] = dedupeStrings(ids.filter((id) => typeof id === "string"));
-          }
-        }
-      }
       const prevCharTags = raw.previousLayout.characterTags && typeof raw.previousLayout.characterTags === "object" ? Object.fromEntries(Object.entries(raw.previousLayout.characterTags).filter(([, ids]) => Array.isArray(ids)).map(([charId, ids]) => [
         charId,
         ids.filter((name) => typeof name === "string")
@@ -408,19 +339,16 @@ class TagStoreService {
       previousLayout = {
         categories: prevCats,
         tags: prevTags,
-        chatTags: prevChatTags,
         characterTags: prevCharTags,
         dividerSymbol: sanitizeDividerSymbol(raw.previousLayout.dividerSymbol)
       };
     }
     return {
-      version: 2,
+      version: 3,
       revision: typeof raw?.revision === "number" && raw.revision >= 1 ? raw.revision : 1,
       categories: sortCategories(categories),
       tags,
-      chatTags,
       settings: {
-        inheritTagsOnFork: typeof raw?.settings?.inheritTagsOnFork === "boolean" ? raw.settings.inheritTagsOnFork : DEFAULT_SETTINGS.inheritTagsOnFork,
         dividerSymbol: sanitizeDividerSymbol(raw?.settings?.dividerSymbol)
       },
       previousLayout
@@ -429,38 +357,15 @@ class TagStoreService {
   async writeStore(store, userId) {
     store.revision += 1;
     if (this.spindle.userStorage) {
-      await this.spindle.userStorage.setJson(STORE_PATH, store, { indent: 2, userId });
+      await withTimeout(this.spindle.userStorage.setJson(STORE_PATH, store, { indent: 2, userId }), RPC_TIMEOUT_MS, "Write tag store");
     } else {
-      await this.spindle.storage.setJson(STORE_PATH, store, { indent: 2 });
+      await withTimeout(this.spindle.storage.setJson(STORE_PATH, store, { indent: 2 }), RPC_TIMEOUT_MS, "Write tag store");
     }
   }
   getPermissionsState() {
     return {
-      characters: this.spindle.permissions.has("characters"),
-      chats: this.spindle.permissions.has("chats")
+      characters: this.spindle.permissions.has("characters")
     };
-  }
-  async fetchAllPaginated(fetchPage, mapRow, label) {
-    const firstPage = await withTimeout(fetchPage(0), RPC_TIMEOUT_MS, label);
-    const out = firstPage.data.map(mapRow);
-    const step = firstPage.data.length;
-    if (step === 0 || out.length >= firstPage.total) {
-      return out;
-    }
-    const offsets = [];
-    for (let offset = step;offset < firstPage.total; offset += step) {
-      offsets.push(offset);
-    }
-    for (let start = 0;start < offsets.length; start += PAGE_CONCURRENCY) {
-      const batch = offsets.slice(start, start + PAGE_CONCURRENCY);
-      const pages = await Promise.all(batch.map((offset) => withTimeout(fetchPage(offset), RPC_TIMEOUT_MS, label)));
-      for (const page of pages) {
-        for (const row of page.data) {
-          out.push(mapRow(row));
-        }
-      }
-    }
-    return out;
   }
   async listAllCharacters(userId, forceRefresh = false) {
     if (!this.spindle.permissions.has("characters")) {
@@ -474,28 +379,27 @@ class TagStoreService {
     if (!forceRefresh && isFresh) {
       return cache.characters;
     }
-    const results = await this.fetchAllPaginated((offset) => this.spindle.characters.list({ limit: PAGE_SIZE, offset, userId }), toCachedCharacter, "List characters");
+    const firstPage = await withTimeout(this.spindle.characters.list({ limit: PAGE_SIZE, offset: 0, userId }), RPC_TIMEOUT_MS, "List characters");
+    const results = firstPage.data.map(toCachedCharacter);
+    const step = firstPage.data.length;
+    if (step > 0 && results.length < firstPage.total) {
+      const offsets = [];
+      for (let offset = step;offset < firstPage.total; offset += step) {
+        offsets.push(offset);
+      }
+      for (let start = 0;start < offsets.length; start += PAGE_CONCURRENCY) {
+        const batch = offsets.slice(start, start + PAGE_CONCURRENCY);
+        const pages = await Promise.all(batch.map((offset) => withTimeout(this.spindle.characters.list({ limit: PAGE_SIZE, offset, userId }), RPC_TIMEOUT_MS, "List characters")));
+        for (const page of pages) {
+          for (const row of page.data) {
+            results.push(toCachedCharacter(row));
+          }
+        }
+      }
+    }
     cache.characters = results;
     cache.charsLoaded = true;
     cache.charsFetchedAt = Date.now();
-    return results;
-  }
-  async listAllChats(userId, forceRefresh = false) {
-    if (!this.spindle.permissions.has("chats")) {
-      const cache2 = this.getOrCreateCache(userId);
-      cache2.chats = [];
-      cache2.chatsLoaded = false;
-      return [];
-    }
-    const cache = this.getOrCreateCache(userId);
-    const isFresh = cache.chatsLoaded && Date.now() - cache.chatsFetchedAt < CACHE_TTL_MS;
-    if (!forceRefresh && isFresh) {
-      return cache.chats;
-    }
-    const results = await this.fetchAllPaginated((offset) => this.spindle.chats.list({ limit: PAGE_SIZE, offset, userId }), toCachedChat, "List chats");
-    cache.chats = results;
-    cache.chatsLoaded = true;
-    cache.chatsFetchedAt = Date.now();
     return results;
   }
   resolveDefinitions(store) {
@@ -587,11 +491,9 @@ class TagStoreService {
     }
     return updatedChars;
   }
-  buildSnapshot(store, rawCharacters, rawChats, permissions) {
-    const { sortedCategories, sortedTags, tagsById, tagByNorm } = this.resolveDefinitions(store);
-    const charNameById = new Map;
+  buildSnapshot(store, rawCharacters, permissions) {
+    const { sortedCategories, sortedTags, tagByNorm } = this.resolveDefinitions(store);
     const characters = rawCharacters.map((c) => {
-      charNameById.set(c.id, c.name);
       const sortedNames = sortTagNamesByCategory(c.tags ?? [], tagByNorm, sortedCategories);
       const tagIds = [];
       for (const name of sortedNames) {
@@ -603,34 +505,17 @@ class TagStoreService {
       return {
         id: c.id,
         name: c.name,
-        avatarUrl: c.avatar_url ?? null,
-        tags: sortedNames,
         tagIds: dedupeStrings(tagIds),
         updatedAt: c.updated_at
       };
     });
-    const liveChatIds = new Set;
-    const chats = rawChats.map((chat) => {
-      liveChatIds.add(chat.id);
-      const rawIds = store.chatTags[chat.id] ?? [];
-      const sortedIds = sortTagIdsByCategory(rawIds, tagsById, sortedCategories);
-      return {
-        id: chat.id,
-        characterId: chat.character_id,
-        characterName: charNameById.get(chat.character_id) ?? "",
-        name: chat.name,
-        tagIds: sortedIds,
-        updatedAt: chat.updated_at
-      };
-    });
-    const usageByTagId = computeUsageByTagId(sortedTags, characters, chats);
-    const cleanupReport = computeCleanupReport(sortedTags, usageByTagId, Object.keys(store.chatTags), liveChatIds, permissions.chats);
+    const usageByTagId = computeUsageByTagId(sortedTags, characters);
+    const cleanupReport = computeCleanupReport(sortedTags, usageByTagId);
     return {
       revision: store.revision,
       categories: sortedCategories,
       tags: sortedTags,
       characters,
-      chats,
       usageByTagId,
       cleanupReport,
       settings: { ...store.settings },
@@ -640,18 +525,12 @@ class TagStoreService {
   }
   async loadContextAndBuildSnapshot(store, userId, forceRefresh = false) {
     const permissions = this.getPermissionsState();
-    const [rawCharacters, rawChats] = await Promise.all([
-      this.listAllCharacters(userId, forceRefresh),
-      this.listAllChats(userId, forceRefresh).catch((err) => {
-        this.spindle.log.warn(`Tag Manager chat list fetch failed: ${err instanceof Error ? err.message : String(err)}`);
-        return this.getOrCreateCache(userId).chats;
-      })
-    ]);
+    const rawCharacters = await this.listAllCharacters(userId, forceRefresh);
     const discovered = await this.syncNativeCharacterTags(store, rawCharacters);
     if (discovered) {
       await this.writeStore(store, userId);
     }
-    return this.buildSnapshot(store, rawCharacters, rawChats, permissions);
+    return this.buildSnapshot(store, rawCharacters, permissions);
   }
   getSnapshot(userId, options) {
     return this.enqueue(userId, async () => {
@@ -751,14 +630,6 @@ class TagStoreService {
       if (!removed) {
         throw new Error("Tag not found.");
       }
-      for (const [chatId, ids] of Object.entries(store.chatTags)) {
-        const filtered = ids.filter((id) => id !== tagId);
-        if (filtered.length === 0) {
-          delete store.chatTags[chatId];
-        } else {
-          store.chatTags[chatId] = filtered;
-        }
-      }
       if (this.spindle.permissions.has("characters")) {
         const removedNorm = normalizeTagName(removed.name);
         const anotherWithSameName = store.tags.some((t) => normalizeTagName(t.name) === removedNorm);
@@ -777,7 +648,6 @@ class TagStoreService {
       const characters = await this.listAllCharacters(userId);
       store.previousLayout = cloneBackup(store, characters);
       store.tags = [];
-      store.chatTags = {};
       if (this.spindle.permissions.has("characters")) {
         const dirtyChars = characters.filter((c) => (c.tags ?? []).length > 0);
         for (let start = 0;start < dirtyChars.length; start += UPDATE_CONCURRENCY) {
@@ -858,10 +728,8 @@ class TagStoreService {
         });
       }
       const removedNormNames = new Set;
-      const removedIds = new Set;
       for (const prevTag of store.tags) {
         if (!keptPreviousIds.has(prevTag.id)) {
-          removedIds.add(prevTag.id);
           const norm = normalizeTagName(prevTag.name);
           if (!seenTagNames.has(norm)) {
             removedNormNames.add(norm);
@@ -871,14 +739,6 @@ class TagStoreService {
       store.categories = nextCategories;
       store.tags = nextTags;
       store.settings.dividerSymbol = sanitizeDividerSymbol(layout.dividerSymbol);
-      for (const [chatId, ids] of Object.entries(store.chatTags)) {
-        const filtered = ids.filter((id) => !removedIds.has(id));
-        if (filtered.length === 0) {
-          delete store.chatTags[chatId];
-        } else {
-          store.chatTags[chatId] = filtered;
-        }
-      }
       if (this.spindle.permissions.has("characters")) {
         await this.syncAllCharactersTagOrder(store, characters, userId, renameMap, removedNormNames);
       }
@@ -916,10 +776,6 @@ class TagStoreService {
       }
       store.categories = sortCategories(prev.categories.map((c) => ({ ...c })));
       store.tags = prev.tags.map((t) => ({ ...t }));
-      store.chatTags = {};
-      for (const [k, v] of Object.entries(prev.chatTags)) {
-        store.chatTags[k] = [...v];
-      }
       store.settings.dividerSymbol = sanitizeDividerSymbol(prev.dividerSymbol);
       store.previousLayout = currentBackup;
       if (this.spindle.permissions.has("characters")) {
@@ -947,69 +803,42 @@ class TagStoreService {
   }
   setItemTags(target, tagIds, userId) {
     return this.enqueue(userId, async () => {
+      if (!this.spindle.permissions.has("characters")) {
+        throw new Error('Missing "characters" permission to tag characters.');
+      }
       const store = await this.readStore(userId);
       const { sortedCategories, tagsById, tagByNorm } = this.resolveDefinitions(store);
-      const validIds = sortTagIdsByCategory(tagIds.filter((id) => tagsById.has(id)), tagsById, sortedCategories);
-      if (target.kind === "chat") {
-        if (!this.spindle.permissions.has("chats")) {
-          throw new Error('Missing "chats" permission to tag chats.');
-        }
-        if (validIds.length === 0) {
-          delete store.chatTags[target.id];
-        } else {
-          store.chatTags[target.id] = validIds;
-        }
-        await this.writeStore(store, userId);
-      } else {
-        if (!this.spindle.permissions.has("characters")) {
-          throw new Error('Missing "characters" permission to tag characters.');
-        }
-        const char = await this.spindle.characters.get(target.id, userId);
-        if (!char) {
-          throw new Error("Character not found.");
-        }
-        const rawNames = validIds.map((id) => tagsById.get(id)?.name).filter((name) => Boolean(name));
-        const tagNames = sortTagNamesByCategory(rawNames, tagByNorm, sortedCategories);
-        await this.updateCharacterTags(char.id, tagNames, userId);
+      const validIds = tagIds.filter((id) => tagsById.has(id));
+      const char = await withTimeout(this.spindle.characters.get(target.id, userId), RPC_TIMEOUT_MS, "Get character");
+      if (!char) {
+        throw new Error("Character not found.");
       }
+      const rawNames = validIds.map((id) => tagsById.get(id)?.name).filter((name) => Boolean(name));
+      const tagNames = sortTagNamesByCategory(rawNames, tagByNorm, sortedCategories);
+      await this.updateCharacterTags(char.id, tagNames, userId);
       return this.loadContextAndBuildSnapshot(store, userId);
     });
   }
   toggleItemTag(target, tagId, assigned, userId) {
     return this.enqueue(userId, async () => {
+      if (!this.spindle.permissions.has("characters")) {
+        throw new Error('Missing "characters" permission to tag characters.');
+      }
       const store = await this.readStore(userId);
       const { sortedCategories, tagsById, tagByNorm } = this.resolveDefinitions(store);
       const tag = tagsById.get(tagId);
       if (!tag) {
         throw new Error("Tag not found.");
       }
-      if (target.kind === "chat") {
-        if (!this.spindle.permissions.has("chats")) {
-          throw new Error('Missing "chats" permission to tag chats.');
-        }
-        const existing = store.chatTags[target.id] ?? [];
-        const next = assigned ? dedupeStrings([...existing, tagId]) : existing.filter((id) => id !== tagId);
-        const sortedNext = sortTagIdsByCategory(next, tagsById, sortedCategories);
-        if (sortedNext.length === 0) {
-          delete store.chatTags[target.id];
-        } else {
-          store.chatTags[target.id] = sortedNext;
-        }
-        await this.writeStore(store, userId);
-      } else {
-        if (!this.spindle.permissions.has("characters")) {
-          throw new Error('Missing "characters" permission to tag characters.');
-        }
-        const char = await this.spindle.characters.get(target.id, userId);
-        if (!char) {
-          throw new Error("Character not found.");
-        }
-        const targetNorm = normalizeTagName(tag.name);
-        const current = char.tags ?? [];
-        const rawNext = assigned ? [...current, tag.name] : current.filter((t) => normalizeTagName(t) !== targetNorm);
-        const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
-        await this.updateCharacterTags(char.id, sortedNext, userId);
+      const char = await withTimeout(this.spindle.characters.get(target.id, userId), RPC_TIMEOUT_MS, "Get character");
+      if (!char) {
+        throw new Error("Character not found.");
       }
+      const targetNorm = normalizeTagName(tag.name);
+      const current = char.tags ?? [];
+      const rawNext = assigned ? [...current, tag.name] : current.filter((t) => normalizeTagName(t) !== targetNorm);
+      const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
+      await this.updateCharacterTags(char.id, sortedNext, userId);
       return this.loadContextAndBuildSnapshot(store, userId);
     });
   }
@@ -1019,71 +848,35 @@ class TagStoreService {
         const store2 = await this.readStore(userId);
         return this.loadContextAndBuildSnapshot(store2, userId);
       }
+      if (!this.spindle.permissions.has("characters")) {
+        throw new Error('Missing "characters" permission to bulk-tag characters.');
+      }
       const store = await this.readStore(userId);
       const { sortedCategories, tagsById, tagByNorm } = this.resolveDefinitions(store);
       const validIds = dedupeStrings(tagIds.filter((id) => tagsById.has(id)));
-      const actionTagSet = new Set(validIds);
       const actionTagNames = dedupeTagNamesCaseInsensitive(validIds.map((id) => tagsById.get(id)?.name).filter((name) => Boolean(name)));
       const actionNormSet = new Set(actionTagNames.map((n) => normalizeTagName(n)));
-      let chatMutated = false;
-      const charTargets = [];
-      for (const target of targets) {
-        if (target.kind === "chat") {
-          if (!this.spindle.permissions.has("chats")) {
-            throw new Error('Missing "chats" permission to bulk-tag chats.');
-          }
-          const existing = store.chatTags[target.id] ?? [];
-          let next;
+      const allChars = await this.listAllCharacters(userId);
+      const charById = new Map(allChars.map((c) => [c.id, c]));
+      const uniqueCharIds = dedupeStrings(targets.map((t) => t.id));
+      for (let start = 0;start < uniqueCharIds.length; start += UPDATE_CONCURRENCY) {
+        const chunk = uniqueCharIds.slice(start, start + UPDATE_CONCURRENCY);
+        await Promise.all(chunk.map(async (charId) => {
+          const char = charById.get(charId);
+          if (!char)
+            return;
+          const existing = char.tags ?? [];
+          let rawNext;
           if (action === "add") {
-            next = dedupeStrings([...existing, ...validIds]);
+            rawNext = [...existing, ...actionTagNames];
           } else if (action === "remove") {
-            next = existing.filter((id) => !actionTagSet.has(id));
+            rawNext = existing.filter((n) => !actionNormSet.has(normalizeTagName(n)));
           } else {
-            next = [...validIds];
+            rawNext = [...actionTagNames];
           }
-          const sortedNext = sortTagIdsByCategory(next, tagsById, sortedCategories);
-          if (sortedNext.length === 0) {
-            if (target.id in store.chatTags) {
-              delete store.chatTags[target.id];
-              chatMutated = true;
-            }
-          } else {
-            store.chatTags[target.id] = sortedNext;
-            chatMutated = true;
-          }
-        } else {
-          charTargets.push(target.id);
-        }
-      }
-      if (charTargets.length > 0) {
-        if (!this.spindle.permissions.has("characters")) {
-          throw new Error('Missing "characters" permission to bulk-tag characters.');
-        }
-        const allChars = await this.listAllCharacters(userId);
-        const charById = new Map(allChars.map((c) => [c.id, c]));
-        const uniqueCharIds = dedupeStrings(charTargets);
-        for (let start = 0;start < uniqueCharIds.length; start += UPDATE_CONCURRENCY) {
-          const chunk = uniqueCharIds.slice(start, start + UPDATE_CONCURRENCY);
-          await Promise.all(chunk.map(async (charId) => {
-            const char = charById.get(charId);
-            if (!char)
-              return;
-            const existing = char.tags ?? [];
-            let rawNext;
-            if (action === "add") {
-              rawNext = [...existing, ...actionTagNames];
-            } else if (action === "remove") {
-              rawNext = existing.filter((n) => !actionNormSet.has(normalizeTagName(n)));
-            } else {
-              rawNext = [...actionTagNames];
-            }
-            const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
-            await this.updateCharacterTags(char.id, sortedNext, userId);
-          }));
-        }
-      }
-      if (chatMutated) {
-        await this.writeStore(store, userId);
+          const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
+          await this.updateCharacterTags(char.id, sortedNext, userId);
+        }));
       }
       return this.loadContextAndBuildSnapshot(store, userId);
     });
@@ -1099,26 +892,6 @@ class TagStoreService {
       const sources = store.tags.filter((t) => sourceSet.has(t.id));
       if (sources.length === 0) {
         return this.loadContextAndBuildSnapshot(store, userId);
-      }
-      for (const [chatId, ids] of Object.entries(store.chatTags)) {
-        let hadSource = false;
-        const next = [];
-        for (const id of ids) {
-          if (sourceSet.has(id)) {
-            hadSource = true;
-          } else {
-            next.push(id);
-          }
-        }
-        if (hadSource) {
-          next.push(targetTagId);
-        }
-        const deduped = dedupeStrings(next);
-        if (deduped.length === 0) {
-          delete store.chatTags[chatId];
-        } else {
-          store.chatTags[chatId] = deduped;
-        }
       }
       const renameMap = new Map;
       for (const s of sources) {
@@ -1138,25 +911,11 @@ class TagStoreService {
     return this.enqueue(userId, async () => {
       const store = await this.readStore(userId);
       const permissions = this.getPermissionsState();
-      const [rawCharacters, rawChats] = await Promise.all([
-        this.listAllCharacters(userId, true),
-        this.listAllChats(userId, true)
-      ]);
+      const rawCharacters = await this.listAllCharacters(userId, true);
       await this.syncNativeCharacterTags(store, rawCharacters);
       let removedUnused = 0;
       let mergedDuplicates = 0;
-      let prunedChats = 0;
       let dirty = false;
-      if (options.pruneOrphanedChats && permissions.chats) {
-        const liveChatIds = new Set(rawChats.map((c) => c.id));
-        for (const chatId of Object.keys(store.chatTags)) {
-          if (!liveChatIds.has(chatId)) {
-            delete store.chatTags[chatId];
-            prunedChats += 1;
-            dirty = true;
-          }
-        }
-      }
       if (options.mergeCaseDuplicates) {
         const groups = new Map;
         for (const tag of store.tags) {
@@ -1166,33 +925,25 @@ class TagStoreService {
           groups.set(norm, list);
         }
         const removeIds = new Set;
-        const remap = new Map;
         for (const group of groups.values()) {
           if (group.length <= 1)
             continue;
           group.sort((a, b) => a.createdAt - b.createdAt);
-          const canonical = group[0];
-          if (!canonical)
-            continue;
           for (let i = 1;i < group.length; i += 1) {
             const dup = group[i];
             if (!dup)
               continue;
             removeIds.add(dup.id);
-            remap.set(dup.id, canonical.id);
             mergedDuplicates += 1;
           }
         }
         if (removeIds.size > 0) {
-          for (const [chatId, ids] of Object.entries(store.chatTags)) {
-            store.chatTags[chatId] = dedupeStrings(ids.map((id) => remap.get(id) ?? id));
-          }
           store.tags = store.tags.filter((t) => !removeIds.has(t.id));
           dirty = true;
         }
       }
       if (options.deleteUnused) {
-        const interim = this.buildSnapshot(store, rawCharacters, rawChats, permissions);
+        const interim = this.buildSnapshot(store, rawCharacters, permissions);
         const unusedIds = new Set(interim.cleanupReport.unusedTagIds);
         if (unusedIds.size > 0) {
           store.tags = store.tags.filter((t) => !unusedIds.has(t.id));
@@ -1203,11 +954,10 @@ class TagStoreService {
       if (dirty) {
         await this.writeStore(store, userId);
       }
-      const snapshot = this.buildSnapshot(store, rawCharacters, rawChats, permissions);
+      const snapshot = this.buildSnapshot(store, rawCharacters, permissions);
       return {
         removedUnused,
         mergedDuplicates,
-        prunedChats,
         snapshot
       };
     });
@@ -1215,27 +965,9 @@ class TagStoreService {
   updateSettings(patch, userId) {
     return this.enqueue(userId, async () => {
       const store = await this.readStore(userId);
-      if (typeof patch.inheritTagsOnFork === "boolean") {
-        store.settings.inheritTagsOnFork = patch.inheritTagsOnFork;
-      }
       if (typeof patch.dividerSymbol === "string") {
         store.settings.dividerSymbol = sanitizeDividerSymbol(patch.dividerSymbol);
       }
-      await this.writeStore(store, userId);
-      return this.loadContextAndBuildSnapshot(store, userId);
-    });
-  }
-  inheritChatTagsOnFork(sourceChatId, forkedChatId, userId) {
-    return this.enqueue(userId, async () => {
-      const store = await this.readStore(userId);
-      if (!store.settings.inheritTagsOnFork) {
-        return null;
-      }
-      const sourceTags = store.chatTags[sourceChatId];
-      if (!sourceTags || sourceTags.length === 0) {
-        return null;
-      }
-      store.chatTags[forkedChatId] = dedupeStrings(sourceTags);
       await this.writeStore(store, userId);
       return this.loadContextAndBuildSnapshot(store, userId);
     });
@@ -1278,8 +1010,8 @@ function initTagManagerBackend(spindle2) {
       spindle2.log.warn(`Tag Manager snapshot refresh failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
-  const scheduleRefresh = (userId, kind) => {
-    store.invalidateCache(userId, kind);
+  const scheduleRefresh = (userId) => {
+    store.invalidateCache(userId);
     const key = userId ?? "__default__";
     const existing = refreshTimers.get(key);
     if (existing) {
@@ -1351,7 +1083,7 @@ function initTagManagerBackend(spindle2) {
         }
         case "ltm:bulk_update_tags": {
           const snapshot = await store.bulkUpdateTags(payload.targets, payload.tagIds, payload.action, userId);
-          replyAction(requestId, snapshot, `Updated ${payload.targets.length} item(s).`, userId, frontendSessionId);
+          replyAction(requestId, snapshot, `Updated ${payload.targets.length} character(s).`, userId, frontendSessionId);
           break;
         }
         case "ltm:merge_tags": {
@@ -1366,23 +1098,12 @@ function initTagManagerBackend(spindle2) {
             parts.push(`${res.removedUnused} unused`);
           if (res.mergedDuplicates > 0)
             parts.push(`${res.mergedDuplicates} duplicate(s) merged`);
-          if (res.prunedChats > 0)
-            parts.push(`${res.prunedChats} orphaned chat(s) pruned`);
           replyAction(requestId, res.snapshot, parts.length > 0 ? `Cleanup: ${parts.join(", ")}.` : "Nothing to clean up.", userId, frontendSessionId);
           break;
         }
         case "ltm:update_settings": {
           const snapshot = await store.updateSettings(payload.settings, userId);
           replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
-          break;
-        }
-        case "ltm:open_quick_tag": {
-          sendReply({
-            type: "ltm:ui_command",
-            command: "open_quick_tag",
-            chatId: payload.chatId ?? null,
-            characterId: payload.characterId ?? null
-          }, userId, frontendSessionId);
           break;
         }
       }
@@ -1397,42 +1118,25 @@ function initTagManagerBackend(spindle2) {
     }
   }));
   disposers.push(spindle2.permissions.onChanged(() => {
-    scheduleRefresh(undefined, "all");
+    scheduleRefresh(undefined);
   }));
   disposers.push(spindle2.on("CHARACTER_EDITED", (_payload, userId) => {
     if (store.isSelfCharacterEventSuppressed(userId)) {
       return;
     }
-    scheduleRefresh(userId, "characters");
+    scheduleRefresh(userId);
   }));
   disposers.push(spindle2.on("CHARACTER_DELETED", (_payload, userId) => {
-    scheduleRefresh(userId, "characters");
+    scheduleRefresh(userId);
   }));
   disposers.push(spindle2.on("CHARACTER_DUPLICATED", (_payload, userId) => {
-    scheduleRefresh(userId, "characters");
-  }));
-  disposers.push(spindle2.on("CHAT_CHANGED", (payload, userId) => {
-    const changed = isRecord(payload) && Array.isArray(payload.changedFields) ? payload.changedFields : null;
-    if (!changed || changed.includes("name")) {
-      scheduleRefresh(userId, "chats");
-    }
-  }));
-  disposers.push(spindle2.on("CHAT_FORKED", async (payload, userId) => {
-    try {
-      store.invalidateCache(userId, "chats");
-      const snapshot = await store.inheritChatTagsOnFork(payload.sourceChatId, payload.forkedChatId, userId);
-      if (snapshot) {
-        sendReply({ type: "ltm:snapshot", snapshot }, userId);
-      }
-    } catch (error) {
-      spindle2.log.warn(`Tag Manager fork inheritance failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    scheduleRefresh(userId);
   }));
   disposers.push(spindle2.on("USER_LOGGED_OUT", (payload) => {
     if (isRecord(payload) && typeof payload.userId === "string") {
-      store.invalidateCache(payload.userId, "all");
+      store.invalidateCache(payload.userId);
     } else {
-      store.invalidateCache(undefined, "all");
+      store.invalidateCache(undefined);
     }
   }));
   if (spindle2.commands) {
@@ -1440,8 +1144,8 @@ function initTagManagerBackend(spindle2) {
       {
         id: "open-tag-manager",
         label: "Open Tag Manager",
-        description: "Browse, filter, and organize character and chat tags",
-        keywords: ["tags", "filter", "organize", "characters", "chats"],
+        description: "Browse, filter, and organize character tags",
+        keywords: ["tags", "filter", "organize", "characters"],
         scope: "global"
       },
       {
@@ -1452,10 +1156,10 @@ function initTagManagerBackend(spindle2) {
         scope: "global"
       },
       {
-        id: "quick-tag-active-chat",
-        label: "Quick-Tag Current Chat & Character",
-        description: "Add or remove tags on the active chat and character",
-        keywords: ["tag", "quick", "chat", "character"],
+        id: "quick-tag-active-character",
+        label: "Quick-Tag Active Character",
+        description: "Add or remove tags on the active character",
+        keywords: ["tag", "quick", "character"],
         scope: "chat"
       }
     ]);
@@ -1470,16 +1174,16 @@ function initTagManagerBackend(spindle2) {
         }
       } else if (commandId === "manage-tag-categories") {
         sendReply({ type: "ltm:ui_command", command: "open_category_manager" }, userId, frontendSessionId);
-      } else if (commandId === "quick-tag-active-chat") {
+      } else if (commandId === "quick-tag-active-character") {
         sendReply({
           type: "ltm:ui_command",
           command: "open_quick_tag",
-          chatId: context.chatId ?? null,
           characterId: context.characterId ?? null
         }, userId, frontendSessionId);
       }
     }));
   }
+  sendReply({ type: "ltm:backend_ready" });
   spindle2.log.info("Tag Manager backend initialized.");
   return () => {
     for (const timer of refreshTimers.values()) {

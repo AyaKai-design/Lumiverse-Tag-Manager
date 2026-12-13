@@ -27,29 +27,16 @@ export interface TagDefinition {
 export interface TaggedCharacterSummary {
   id: string;
   name: string;
-  avatarUrl: string | null;
-  tags: string[]; // Tag names in category-then-alphabetical order (synced with CharacterDTO.tags)
   tagIds: string[]; // Resolved TagDefinition IDs in category-then-alphabetical order
   updatedAt: number;
 }
 
-export interface TaggedChatSummary {
-  id: string;
-  characterId: string;
-  characterName: string;
-  name: string;
-  tagIds: string[];
-  updatedAt: number;
-}
-
 export interface TagManagerSettings {
-  inheritTagsOnFork: boolean;
   dividerSymbol: string;
 }
 
 export interface TagUsageCounts {
   characters: number;
-  chats: number;
   total: number;
 }
 
@@ -59,12 +46,10 @@ export interface TagCleanupReport {
     normalizedName: string;
     tagIds: string[];
   }>;
-  orphanedChatIds: string[];
 }
 
 export interface TagPermissionsState {
   characters: boolean;
-  chats: boolean;
 }
 
 export interface TagManagerSnapshot {
@@ -72,7 +57,6 @@ export interface TagManagerSnapshot {
   categories: TagCategory[];
   tags: TagDefinition[];
   characters: TaggedCharacterSummary[];
-  chats: TaggedChatSummary[];
   usageByTagId: Record<string, TagUsageCounts>;
   cleanupReport: TagCleanupReport;
   settings: TagManagerSettings;
@@ -101,16 +85,12 @@ export interface TagLayoutDraft {
   dividerSymbol: string;
 }
 
-export type ItemEntityType = 'character' | 'chat';
-
 export interface ItemTargetRef {
-  kind: ItemEntityType;
+  kind: 'character';
   id: string;
 }
 
 export type TagFilterMode = 'any' | 'all' | 'untagged';
-
-export type EntityFilterKind = 'all' | ItemEntityType;
 
 export type BulkTagAction = 'add' | 'remove' | 'replace';
 
@@ -189,22 +169,18 @@ export type FrontendToBackendMessage =
       options: {
         deleteUnused?: boolean;
         mergeCaseDuplicates?: boolean;
-        pruneOrphanedChats?: boolean;
       };
     }
   | {
       type: 'ltm:update_settings';
       requestId: string;
       settings: Partial<TagManagerSettings>;
-    }
-  | {
-      type: 'ltm:open_quick_tag';
-      requestId: string;
-      chatId?: string | null;
-      characterId?: string | null;
     };
 
 export type BackendToFrontendMessage =
+  | {
+      type: 'ltm:backend_ready';
+    }
   | {
       type: 'ltm:snapshot';
       requestId?: string;
@@ -225,6 +201,5 @@ export type BackendToFrontendMessage =
   | {
       type: 'ltm:ui_command';
       command: 'open_manager' | 'open_quick_tag' | 'open_category_manager';
-      chatId?: string | null;
       characterId?: string | null;
     };

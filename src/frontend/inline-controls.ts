@@ -16,7 +16,6 @@ const LANDING_RESULTS_PAGE_SIZE = 30;
 export interface InlineControlsOptions {
   onOpenQuickTag: () => void;
   onOpenCategoryManager: () => void;
-  onOpenCharacterTags?: (characterId: string) => void;
   onToggleTag: (target: ItemTargetRef, tagId: string, assigned: boolean) => Promise<void>;
   onCreateAndAssign: (target: ItemTargetRef, name: string, color?: string) => Promise<void>;
   onRequestPermissions: (missing: string[]) => Promise<void>;
@@ -39,27 +38,6 @@ export function createInlineControls(
   let landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
   const landingSelectedTagIds = new Set<string>();
   let landingResultsBox: HTMLElement | null = null;
-
-  const landingTagList = new TagListWidget({
-    onToggleTag: (tagId) => {
-      if (landingSelectedTagIds.has(tagId)) {
-        landingSelectedTagIds.delete(tagId);
-      } else {
-        landingSelectedTagIds.add(tagId);
-      }
-      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
-      renderLandingTagList();
-    },
-    onManageTags: options.onOpenCategoryManager,
-    onClearSelection: () => {
-      landingSelectedTagIds.clear();
-      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
-      renderLandingTagList();
-    },
-    onVisibilityChange: () => {
-      if (latestSnapshot) renderLandingResults(latestSnapshot);
-    },
-  });
 
   let inputBarAction: SpindleInputBarActionHandle | null = null;
   let inputBarClickUnsub: Disposer | null = null;
@@ -84,31 +62,28 @@ export function createInlineControls(
 
   const syncInputBarAction = () => {
     if (disposed || !inputBarAction) return;
-    const { chatId, characterId } = ctx.getActiveChat();
-    const hasTarget = Boolean(chatId || characterId);
+    const { characterId } = ctx.getActiveChat();
+    const hasTarget = Boolean(characterId);
     inputBarAction.setEnabled(hasTarget);
 
     if (!hasTarget) {
-      inputBarAction.setLabel('Chat Tags');
-      inputBarAction.setSubtitle('Open a chat to quick-tag it');
+      inputBarAction.setLabel('Character Tags');
+      inputBarAction.setSubtitle('Open a character chat to quick-tag');
       return;
     }
 
     const snap = latestSnapshot;
-    const chatTags =
-      snap && chatId ? snap.chats.find((c) => c.id === chatId)?.tagIds ?? [] : [];
     const charTags =
       snap && characterId ? snap.characters.find((c) => c.id === characterId)?.tagIds ?? [] : [];
-    const combinedIds = chatTags.length > 0 ? chatTags : charTags;
 
-    if (!snap || combinedIds.length === 0) {
-      inputBarAction.setLabel('Chat Tags');
-      inputBarAction.setSubtitle('Add or edit tags for this chat & character');
+    if (!snap || charTags.length === 0) {
+      inputBarAction.setLabel('Character Tags');
+      inputBarAction.setSubtitle('Add or edit tags for this character');
       return;
     }
 
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
-    const names = combinedIds
+    const names = charTags
       .map((id) => tagsById.get(id)?.name)
       .filter((name): name is string => Boolean(name));
 
@@ -117,8 +92,8 @@ export function createInlineControls(
         ? names.join(', ')
         : `${names.slice(0, 3).join(', ')} +${names.length - 3}`;
 
-    inputBarAction.setLabel(`Chat Tags (${combinedIds.length})`);
-    inputBarAction.setSubtitle(preview || `${combinedIds.length} tag(s) assigned`);
+    inputBarAction.setLabel(`Character Tags (${charTags.length})`);
+    inputBarAction.setSubtitle(preview || `${charTags.length} tag(s) assigned`);
   };
 
   const renderLandingResults = (snap: TagManagerSnapshot) => {
@@ -132,8 +107,7 @@ export function createInlineControls(
 
     landingResultsBox.style.display = 'flex';
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
-    const items = filterBrowseItems(toBrowseItems(snap.characters, []), tagsById, {
-      entityKind: 'character',
+    const items = filterBrowseItems(toBrowseItems(snap.characters), tagsById, {
       tagFilterMode: 'all',
       selectedTagIds: Array.from(landingSelectedTagIds),
       searchQuery: '',
@@ -198,6 +172,27 @@ export function createInlineControls(
       );
     }
   };
+
+  const landingTagList = new TagListWidget({
+    onToggleTag: (tagId) => {
+      if (landingSelectedTagIds.has(tagId)) {
+        landingSelectedTagIds.delete(tagId);
+      } else {
+        landingSelectedTagIds.add(tagId);
+      }
+      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
+      renderLandingTagList();
+    },
+    onManageTags: options.onOpenCategoryManager,
+    onClearSelection: () => {
+      landingSelectedTagIds.clear();
+      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
+      renderLandingTagList();
+    },
+    onVisibilityChange: () => {
+      if (latestSnapshot) renderLandingResults(latestSnapshot);
+    },
+  });
 
   const renderLandingTagList = () => {
     if (disposed || !landingContainer) return;
@@ -294,13 +289,12 @@ export function createInlineControls(
     );
   };
 
-  // Register Chat Tags option inside the chat input bar Extras menu
   if (typeof ctx.ui.registerInputBarAction === 'function') {
     try {
       inputBarAction = ctx.ui.registerInputBarAction({
         id: 'quick-tag-chat',
-        label: 'Chat Tags',
-        subtitle: 'Add or edit tags for this chat & character',
+        label: 'Character Tags',
+        subtitle: 'Add or edit tags for this character',
         iconSvg: TAG_ICON_SVG,
         enabled: true,
       });
