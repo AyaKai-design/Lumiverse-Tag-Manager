@@ -1,0 +1,16 @@
+{
+  "version": "1.0.0",
+  "name": "Tag Manager",
+  "identifier": "lumiverse_tag_manager",
+  "author": "Lumiverse Community",
+  "github": "https://github.com/lumiverse-community/lumiverse-tag-manager",
+  "homepage": "https://github.com/lumiverse-community/lumiverse-tag-manager",
+  "description": "Organize characters and chats with colored tags, bulk tagging, merge and cleanup tools, tag filtering, and inline quick-tag controls.",
+  "permissions": [
+    "characters",
+    "chats"
+  ],
+  "entry_backend": "dist/backend.js",
+  "entry_frontend": "dist/frontend.js",
+  "minimum_lumiverse_version": "1.0.0"
+}
