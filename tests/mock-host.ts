@@ -12,6 +12,8 @@ import type {
   SpindleDrawerTabHandle,
   SpindleDrawerTabOptions,
   SpindleFrontendContext,
+  SpindleInputBarActionHandle,
+  SpindleInputBarActionOptions,
   SpindleManifest,
   SpindleModalHandle,
   SpindleModalOptions,
@@ -55,6 +57,7 @@ export interface MockHostOptions {
   backendCapabilities?: Record<string, number>;
   frontendCapabilities?: Record<string, number>;
   omitCharacterEditor?: boolean;
+  omitInputBarAction?: boolean;
   omitUiEvents?: boolean;
   omitOnTeardown?: boolean;
   mountPointsInitiallyMissing?: boolean;
@@ -69,6 +72,16 @@ export interface MockDrawerTabRecord {
   destroyed: boolean;
 }
 
+export interface MockInputBarActionRecord {
+  options: SpindleInputBarActionOptions;
+  label: string;
+  subtitle?: string;
+  enabled: boolean;
+  destroyed: boolean;
+  handle: SpindleInputBarActionHandle;
+  click(): void;
+}
+
 export interface MockHostHarness {
   spindle: SpindleAPI;
   ctx: SpindleFrontendContext;
@@ -77,6 +90,7 @@ export interface MockHostHarness {
   storageMap: Map<string, string>;
   drawerTabs: MockDrawerTabRecord[];
   charEditorTabs: Array<{ options: SpindleCharacterEditorTabOptions; handle: SpindleCharacterEditorTabHandle; destroyed: boolean }>;
+  inputBarActions: MockInputBarActionRecord[];
   modals: Array<{ options: SpindleModalOptions; handle: SpindleModalHandle; dismissed: boolean }>;
   confirms: SpindleConfirmOptions[];
   injectedStyles: string[];
@@ -160,6 +174,7 @@ export function createMockLumiverseHost(options: MockHostOptions = {}): MockHost
 
   const drawerTabs: MockDrawerTabRecord[] = [];
   const charEditorTabs: Array<{ options: SpindleCharacterEditorTabOptions; handle: SpindleCharacterEditorTabHandle; destroyed: boolean }> = [];
+  const inputBarActions: MockInputBarActionRecord[] = [];
   const modals: Array<{ options: SpindleModalOptions; handle: SpindleModalHandle; dismissed: boolean }> = [];
   const confirms: SpindleConfirmOptions[] = [];
   const injectedStyles: string[] = [];
@@ -651,7 +666,43 @@ export function createMockLumiverseHost(options: MockHostOptions = {}): MockHost
       createFloatWidget: (() => {}) as any,
       requestDockPanel: (() => {}) as any,
       mountApp: (() => {}) as any,
-      registerInputBarAction: (() => {}) as any,
+      registerInputBarAction: options.omitInputBarAction
+        ? (undefined as any)
+        : (actionOpts: SpindleInputBarActionOptions): SpindleInputBarActionHandle => {
+            const clickHandlers = new Set<() => void>();
+            const rec: MockInputBarActionRecord = {
+              options: actionOpts,
+              label: actionOpts.label,
+              subtitle: actionOpts.subtitle,
+              enabled: actionOpts.enabled ?? true,
+              destroyed: false,
+              click() {
+                for (const fn of clickHandlers) fn();
+              },
+              handle: {
+                actionId: actionOpts.id,
+                setLabel(label: string) {
+                  rec.label = label;
+                },
+                setSubtitle(subtitle?: string) {
+                  rec.subtitle = subtitle;
+                },
+                setEnabled(enabled: boolean) {
+                  rec.enabled = enabled;
+                },
+                onClick(fn: () => void) {
+                  clickHandlers.add(fn);
+                  return () => clickHandlers.delete(fn);
+                },
+                destroy() {
+                  rec.destroyed = true;
+                  clickHandlers.clear();
+                },
+              },
+            };
+            inputBarActions.push(rec);
+            return rec.handle;
+          },
       async showContextMenu() {
         return { selectedKey: null };
       },
@@ -768,6 +819,7 @@ export function createMockLumiverseHost(options: MockHostOptions = {}): MockHost
     storageMap,
     drawerTabs,
     charEditorTabs,
+    inputBarActions,
     modals,
     confirms,
     injectedStyles,

@@ -2,11 +2,12 @@ import type {
   SpindleCharacterEditorState,
   SpindleCharacterEditorTabHandle,
   SpindleFrontendContext,
+  SpindleInputBarActionHandle,
   SpindleMountPoint,
 } from 'lumiverse-spindle-types';
 import type { ItemTargetRef, TagManagerSnapshot } from '../shared/protocol.js';
 import { filterBrowseItems, toBrowseItems } from '../shared/tags-utils.js';
-import { clearChildren, el, type Disposer } from './dom-utils.js';
+import { TAG_ICON_SVG, clearChildren, el, type Disposer } from './dom-utils.js';
 import { buildTargetTagSection } from './quick-tag-modal.js';
 import { buildTagListSection, renderGroupedTagPills } from './tag-list.js';
 
@@ -31,13 +32,13 @@ export function createInlineControls(
   options: InlineControlsOptions,
 ): InlineControlsController {
   let latestSnapshot: TagManagerSnapshot | null = null;
-  let headerContainer: Element | null = null;
   let landingContainer: Element | null = null;
-  let headerMountAttempted = false;
   let landingMountAttempted = false;
   let landingHidden = false;
   const landingSelectedTagIds = new Set<string>();
 
+  let inputBarAction: SpindleInputBarActionHandle | null = null;
+  let inputBarClickUnsub: Disposer | null = null;
   let charEditorTab: SpindleCharacterEditorTabHandle | null = null;
   let charEditorUnsub: Disposer | null = null;
   let charTabActivateUnsub: Disposer | null = null;
@@ -57,12 +58,15 @@ export function createInlineControls(
     }
   };
 
-  const renderHeaderPill = () => {
-    if (disposed || !headerContainer) return;
-    clearChildren(headerContainer);
-
+  const syncInputBarAction = () => {
+    if (disposed || !inputBarAction) return;
     const { chatId, characterId } = ctx.getActiveChat();
-    if (!chatId && !characterId) {
+    const hasTarget = Boolean(chatId || characterId);
+    inputBarAction.setEnabled(hasTarget);
+
+    if (!hasTarget) {
+      inputBarAction.setLabel('Chat Tags');
+      inputBarAction.setSubtitle('Open a chat to quick-tag it');
       return;
     }
 
@@ -72,36 +76,25 @@ export function createInlineControls(
     const charTags =
       snap && characterId ? snap.characters.find((c) => c.id === characterId)?.tagIds ?? [] : [];
     const combinedIds = chatTags.length > 0 ? chatTags : charTags;
-    const tagsById = snap ? new Map(snap.tags.map((t) => [t.id, t])) : new Map();
 
-    const dotsWrap = el('span', { className: 'ltm-header-dots' });
-    for (const tagId of combinedIds.slice(0, 3)) {
-      const tag = tagsById.get(tagId);
-      if (!tag) continue;
-      dotsWrap.appendChild(
-        el('span', {
-          className: 'ltm-swatch',
-          style: { backgroundColor: tag.effectiveColor },
-        }),
-      );
+    if (!snap || combinedIds.length === 0) {
+      inputBarAction.setLabel('Chat Tags');
+      inputBarAction.setSubtitle('Add or edit tags for this chat & character');
+      return;
     }
 
-    const countText = combinedIds.length > 0 ? `Tags (${combinedIds.length})` : 'Tags';
+    const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
+    const names = combinedIds
+      .map((id) => tagsById.get(id)?.name)
+      .filter((name): name is string => Boolean(name));
 
-    const btn = el(
-      'button',
-      {
-        type: 'button',
-        className: 'ltm-header-pill',
-        ariaLabel: 'Quick-tag current chat and character',
-        title: 'Quick-tag current chat & character',
-        onClick: () => options.onOpenQuickTag(),
-      },
-      dotsWrap.childNodes.length > 0 ? dotsWrap : null,
-      countText,
-    );
+    const preview =
+      names.length <= 3
+        ? names.join(', ')
+        : `${names.slice(0, 3).join(', ')} +${names.length - 3}`;
 
-    headerContainer.appendChild(btn);
+    inputBarAction.setLabel(`Chat Tags (${combinedIds.length})`);
+    inputBarAction.setSubtitle(preview || `${combinedIds.length} tag(s) assigned`);
   };
 
   const renderLandingTagList = () => {
@@ -192,13 +185,6 @@ export function createInlineControls(
   };
 
   const ensureMounts = () => {
-    const nextHeader = tryMount('chat_header_right', headerContainer);
-    headerMountAttempted = true;
-    if (nextHeader !== headerContainer) {
-      headerContainer = nextHeader;
-      renderHeaderPill();
-    }
-
     const nextLanding = tryMount('landing_characters', landingContainer);
     landingMountAttempted = true;
     if (nextLanding !== landingContainer) {
@@ -261,6 +247,25 @@ export function createInlineControls(
     );
   };
 
+  // Register Chat Tags option inside the chat input bar Extras menu
+  if (typeof ctx.ui.registerInputBarAction === 'function') {
+    try {
+      inputBarAction = ctx.ui.registerInputBarAction({
+        id: 'quick-tag-chat',
+        label: 'Chat Tags',
+        subtitle: 'Add or edit tags for this chat & character',
+        iconSvg: TAG_ICON_SVG,
+        enabled: true,
+      });
+      inputBarClickUnsub = inputBarAction.onClick(() => {
+        options.onOpenQuickTag();
+      });
+      syncInputBarAction();
+    } catch {
+      inputBarAction = null;
+    }
+  }
+
   ensureMounts();
   if (typeof ctx.ui.registerCharacterEditorTab === 'function') {
     try {
@@ -290,17 +295,17 @@ export function createInlineControls(
   return {
     updateSnapshot(snapshot) {
       latestSnapshot = snapshot;
-      if ((!headerContainer && !headerMountAttempted) || (!landingContainer && !landingMountAttempted)) {
+      if (!landingContainer && !landingMountAttempted) {
         ensureMounts();
       }
-      renderHeaderPill();
+      syncInputBarAction();
       renderLandingTagList();
       renderCharacterEditorTab();
     },
 
     refreshActiveContext() {
       ensureMounts();
-      renderHeaderPill();
+      syncInputBarAction();
       renderLandingTagList();
     },
 
@@ -309,13 +314,12 @@ export function createInlineControls(
     destroy() {
       if (disposed) return;
       disposed = true;
+      inputBarClickUnsub?.();
+      inputBarAction?.destroy();
+      inputBarAction = null;
       charTabActivateUnsub?.();
       charEditorUnsub?.();
       charEditorTab?.destroy();
-      if (headerContainer) {
-        clearChildren(headerContainer);
-        headerContainer = null;
-      }
       if (landingContainer) {
         clearChildren(landingContainer);
         landingContainer = null;

@@ -79,8 +79,7 @@ export const TAG_MANAGER_CSS = `
 .ltm-btn:focus-visible,
 .ltm-chip-btn:focus-visible,
 .ltm-input:focus-visible,
-.ltm-select:focus-visible,
-.ltm-header-pill:focus-visible {
+.ltm-select:focus-visible {
   outline: 2px solid var(--ltm-primary);
   outline-offset: 2px;
 }
@@ -399,32 +398,6 @@ export const TAG_MANAGER_CSS = `
   color: var(--ltm-muted);
   border: 1px dashed var(--ltm-border);
   border-radius: var(--ltm-radius);
-}
-
-.ltm-header-pill {
-  appearance: none;
-  border: 1px solid var(--lumiverse-border, rgba(255, 255, 255, 0.14));
-  background: var(--lumiverse-bg-elevated, rgba(27, 29, 38, 0.85));
-  color: var(--lumiverse-text, #f3f4f6);
-  padding: 4px 10px;
-  min-height: 28px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.ltm-header-pill:hover {
-  border-color: var(--lumiverse-primary, #6366f1);
-}
-
-.ltm-header-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
 }
 
 .ltm-modal,

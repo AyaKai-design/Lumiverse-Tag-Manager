@@ -63,7 +63,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     }
   });
 
-  test('mounts drawer tab, chat header pill, and character editor tab on initial load', async () => {
+  test('registers drawer tab, input bar Extras action, landing Tag List, and character editor tab on initial load', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra', ['Fantasy'])],
       chats: [makeChat('ch1', 'c1', 'Moonlit Inn')],
@@ -77,16 +77,17 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
 
     expect(host.drawerTabs).toHaveLength(1);
     expect(host.charEditorTabs).toHaveLength(1);
+    expect(host.inputBarActions).toHaveLength(1);
+    expect(host.inputBarActions[0]!.label).toBe('Chat Tags (1)');
+    expect(host.inputBarActions[0]!.subtitle).toBe('Fantasy');
+    expect(host.inputBarActions[0]!.enabled).toBe(true);
     expect(host.injectedStyles).toHaveLength(1);
+    expect(host.mountNodes.has('chat_header_right')).toBe(false);
     expect(host.registeredCommands).toEqual([
       'open-tag-manager',
       'manage-tag-categories',
       'quick-tag-active-chat',
     ]);
-
-    const headerMount = host.mountNodes.get('chat_header_right');
-    expect(headerMount).toBeDefined();
-    expect(headerMount?.textContent).toContain('Tags');
 
     const landingMount = host.mountNodes.get('landing_characters');
     expect(landingMount).toBeDefined();
@@ -102,7 +103,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     disposeBackend();
   });
 
-  test('handles late-arriving chat_header_right mount point and missing optional host primitives', async () => {
+  test('handles late-arriving landing_characters mount point and missing optional host primitives', async () => {
     const host = createMockLumiverseHost({
       characters: [makeChar('c1', 'Lyra', ['Sci-Fi'])],
       chats: [makeChat('ch1', 'c1', 'Orbital Station')],
@@ -110,6 +111,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
       activeCharacterId: null,
       mountPointsInitiallyMissing: true,
       omitCharacterEditor: true,
+      omitInputBarAction: true,
       omitUiEvents: true,
       omitOnTeardown: true,
     });
@@ -118,15 +120,15 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     const disposeFrontend = setup(host.ctx);
     await tick();
 
-    expect(host.mountNodes.has('chat_header_right')).toBe(false);
+    expect(host.mountNodes.has('landing_characters')).toBe(false);
 
-    // Host navigates into a chat and renders chat_header_right late
-    host.setMountPointAvailable('chat_header_right', true);
+    // Host navigates to landing and renders landing_characters late
+    host.setMountPointAvailable('landing_characters', true);
     host.setActiveChat('ch1', 'c1');
     await tick();
 
-    const headerMount = host.mountNodes.get('chat_header_right');
-    expect(headerMount?.textContent).toContain('Tags');
+    const landingMount = host.mountNodes.get('landing_characters');
+    expect(landingMount?.textContent).toContain('Tag List');
 
     disposeFrontend();
     disposeBackend();
@@ -159,6 +161,7 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     expect(host.injectedStyles).toHaveLength(0);
     expect(host.drawerTabs[0]!.destroyed).toBe(true);
     expect(host.charEditorTabs[0]!.destroyed).toBe(true);
+    expect(host.inputBarActions[0]!.destroyed).toBe(true);
 
     // Second init works identically without duplicate handlers
     const disposeBackend2 = initTagManagerBackend(host.spindle);
@@ -195,9 +198,8 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     const shell = host.drawerTabs[0]!.handle.root.querySelector('.ltm-root') as HTMLElement;
     expect(shell.style.getPropertyValue('--ltm-keyboard-inset')).toBe('280px');
 
-    // 2. Click Chat Header Quick-Tag pill -> opens Quick Tag modal -> create & assign tag
-    const pillBtn = host.mountNodes.get('chat_header_right')!.querySelector('button')!;
-    pillBtn.click();
+    // 2. Click Chat Tags option in the chat input Extras menu -> opens Quick Tag modal -> create & assign tag
+    host.inputBarActions[0]!.click();
     await tick();
 
     expect(host.modals).toHaveLength(1);
@@ -209,7 +211,8 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     await tick(40);
 
     expect(host.drawerTabs[0]!.badge).toBe('1');
-    expect(host.mountNodes.get('chat_header_right')!.textContent).toContain('Tags (1)');
+    expect(host.inputBarActions[0]!.label).toBe('Chat Tags (1)');
+    expect(host.inputBarActions[0]!.subtitle).toContain('Pinned');
 
     host.modals[0]!.handle.dismiss();
 

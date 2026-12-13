@@ -1002,12 +1002,12 @@ function createQuickTagModalController(ctx, actions) {
 // src/frontend/inline-controls.ts
 function createInlineControls(ctx, options) {
   let latestSnapshot = null;
-  let headerContainer = null;
   let landingContainer = null;
-  let headerMountAttempted = false;
   let landingMountAttempted = false;
   let landingHidden = false;
   const landingSelectedTagIds = new Set;
+  let inputBarAction = null;
+  let inputBarClickUnsub = null;
   let charEditorTab = null;
   let charEditorUnsub = null;
   let charTabActivateUnsub = null;
@@ -1025,38 +1025,31 @@ function createInlineControls(ctx, options) {
       return null;
     }
   };
-  const renderHeaderPill = () => {
-    if (disposed || !headerContainer)
+  const syncInputBarAction = () => {
+    if (disposed || !inputBarAction)
       return;
-    clearChildren(headerContainer);
     const { chatId, characterId } = ctx.getActiveChat();
-    if (!chatId && !characterId) {
+    const hasTarget = Boolean(chatId || characterId);
+    inputBarAction.setEnabled(hasTarget);
+    if (!hasTarget) {
+      inputBarAction.setLabel("Chat Tags");
+      inputBarAction.setSubtitle("Open a chat to quick-tag it");
       return;
     }
     const snap = latestSnapshot;
     const chatTags = snap && chatId ? snap.chats.find((c) => c.id === chatId)?.tagIds ?? [] : [];
     const charTags = snap && characterId ? snap.characters.find((c) => c.id === characterId)?.tagIds ?? [] : [];
     const combinedIds = chatTags.length > 0 ? chatTags : charTags;
-    const tagsById = snap ? new Map(snap.tags.map((t) => [t.id, t])) : new Map;
-    const dotsWrap = el("span", { className: "ltm-header-dots" });
-    for (const tagId of combinedIds.slice(0, 3)) {
-      const tag = tagsById.get(tagId);
-      if (!tag)
-        continue;
-      dotsWrap.appendChild(el("span", {
-        className: "ltm-swatch",
-        style: { backgroundColor: tag.effectiveColor }
-      }));
+    if (!snap || combinedIds.length === 0) {
+      inputBarAction.setLabel("Chat Tags");
+      inputBarAction.setSubtitle("Add or edit tags for this chat & character");
+      return;
     }
-    const countText = combinedIds.length > 0 ? `Tags (${combinedIds.length})` : "Tags";
-    const btn = el("button", {
-      type: "button",
-      className: "ltm-header-pill",
-      ariaLabel: "Quick-tag current chat and character",
-      title: "Quick-tag current chat & character",
-      onClick: () => options.onOpenQuickTag()
-    }, dotsWrap.childNodes.length > 0 ? dotsWrap : null, countText);
-    headerContainer.appendChild(btn);
+    const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
+    const names = combinedIds.map((id) => tagsById.get(id)?.name).filter((name) => Boolean(name));
+    const preview = names.length <= 3 ? names.join(", ") : `${names.slice(0, 3).join(", ")} +${names.length - 3}`;
+    inputBarAction.setLabel(`Chat Tags (${combinedIds.length})`);
+    inputBarAction.setSubtitle(preview || `${combinedIds.length} tag(s) assigned`);
   };
   const renderLandingTagList = () => {
     if (disposed || !landingContainer)
@@ -1117,12 +1110,6 @@ function createInlineControls(ctx, options) {
     landingContainer.appendChild(wrap);
   };
   const ensureMounts = () => {
-    const nextHeader = tryMount("chat_header_right", headerContainer);
-    headerMountAttempted = true;
-    if (nextHeader !== headerContainer) {
-      headerContainer = nextHeader;
-      renderHeaderPill();
-    }
     const nextLanding = tryMount("landing_characters", landingContainer);
     landingMountAttempted = true;
     if (nextLanding !== landingContainer) {
@@ -1167,6 +1154,23 @@ function createInlineControls(ctx, options) {
       onCreateAndAssign: options.onCreateAndAssign
     }));
   };
+  if (typeof ctx.ui.registerInputBarAction === "function") {
+    try {
+      inputBarAction = ctx.ui.registerInputBarAction({
+        id: "quick-tag-chat",
+        label: "Chat Tags",
+        subtitle: "Add or edit tags for this chat & character",
+        iconSvg: TAG_ICON_SVG,
+        enabled: true
+      });
+      inputBarClickUnsub = inputBarAction.onClick(() => {
+        options.onOpenQuickTag();
+      });
+      syncInputBarAction();
+    } catch {
+      inputBarAction = null;
+    }
+  }
   ensureMounts();
   if (typeof ctx.ui.registerCharacterEditorTab === "function") {
     try {
@@ -1194,16 +1198,16 @@ function createInlineControls(ctx, options) {
   return {
     updateSnapshot(snapshot) {
       latestSnapshot = snapshot;
-      if (!headerContainer && !headerMountAttempted || !landingContainer && !landingMountAttempted) {
+      if (!landingContainer && !landingMountAttempted) {
         ensureMounts();
       }
-      renderHeaderPill();
+      syncInputBarAction();
       renderLandingTagList();
       renderCharacterEditorTab();
     },
     refreshActiveContext() {
       ensureMounts();
-      renderHeaderPill();
+      syncInputBarAction();
       renderLandingTagList();
     },
     ensureHeaderMounted: ensureMounts,
@@ -1211,13 +1215,12 @@ function createInlineControls(ctx, options) {
       if (disposed)
         return;
       disposed = true;
+      inputBarClickUnsub?.();
+      inputBarAction?.destroy();
+      inputBarAction = null;
       charTabActivateUnsub?.();
       charEditorUnsub?.();
       charEditorTab?.destroy();
-      if (headerContainer) {
-        clearChildren(headerContainer);
-        headerContainer = null;
-      }
       if (landingContainer) {
         clearChildren(landingContainer);
         landingContainer = null;
@@ -1308,8 +1311,7 @@ var TAG_MANAGER_CSS = `
 .ltm-btn:focus-visible,
 .ltm-chip-btn:focus-visible,
 .ltm-input:focus-visible,
-.ltm-select:focus-visible,
-.ltm-header-pill:focus-visible {
+.ltm-select:focus-visible {
   outline: 2px solid var(--ltm-primary);
   outline-offset: 2px;
 }
@@ -1628,32 +1630,6 @@ var TAG_MANAGER_CSS = `
   color: var(--ltm-muted);
   border: 1px dashed var(--ltm-border);
   border-radius: var(--ltm-radius);
-}
-
-.ltm-header-pill {
-  appearance: none;
-  border: 1px solid var(--lumiverse-border, rgba(255, 255, 255, 0.14));
-  background: var(--lumiverse-bg-elevated, rgba(27, 29, 38, 0.85));
-  color: var(--lumiverse-text, #f3f4f6);
-  padding: 4px 10px;
-  min-height: 28px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.ltm-header-pill:hover {
-  border-color: var(--lumiverse-primary, #6366f1);
-}
-
-.ltm-header-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
 }
 
 .ltm-modal,

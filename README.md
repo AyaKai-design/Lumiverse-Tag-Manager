@@ -10,9 +10,10 @@ A full-stack **Lumiverse Spindle** extension for organizing **Characters** and *
   - **Manage Tags:** Create tags with curated palette colors or custom hex codes, add descriptions, rename tags (propagates across characters), recolor, merge multiple tags into one, and delete tags.
   - **Cleanup & Preferences:** Detect and remove unused tags, merge case-duplicate tags, prune orphaned chat tag records for deleted chats, and toggle chat-tag inheritance on `CHAT_FORKED`.
 - **Inline Quick-Tag Controls**
-  - **Chat Header Pill:** Compact `Tags` pill mounted at `chat_header_right` showing tag color dots and count; opens the **Quick Tag** modal for the active chat and character.
+  - **Chat Input Extras Option:** `Chat Tags` action registered via `ctx.ui.registerInputBarAction` inside the chat input bar's Extras menu; opens the **Quick Tag** modal for the active chat and character without cluttering the chat header.
+  - **Landing Character Tag List:** Category-grouped **Tag List** mounted at `landing_characters` with `Hide`/`Show`, `Manage tags`, divider symbols, and description previews.
   - **Character Editor Tab:** `Tags` tab inside Lumiverse's Character Editor modal synced directly with `CharacterDTO.tags`.
-  - **Command Palette:** Registers `Open Tag Manager` and `Quick-Tag Current Chat & Character`.
+  - **Command Palette:** Registers `Open Tag Manager`, `Manage Tag Categories`, and `Quick-Tag Current Chat & Character`.
 
 ## Permissions & Host Capabilities
 
