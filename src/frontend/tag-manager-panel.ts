@@ -20,7 +20,10 @@ import {
 } from '../shared/tags-utils.js';
 import { clearChildren, el } from './dom-utils.js';
 import { buildTargetTagSection } from './quick-tag-modal.js';
-import { buildTagListSection, createTagPill, renderGroupedTagPills } from './tag-list.js';
+import { TagListWidget, createTagPill, renderGroupedTagPills } from './tag-list.js';
+
+const BROWSE_PAGE_SIZE = 40;
+const MANAGE_TAGS_PAGE_SIZE = 50;
 
 export interface TagManagerPanelActions {
   onRefresh: () => Promise<void>;
@@ -79,9 +82,11 @@ export class TagManagerPanelView {
   private activeTab: ActiveSubTab = 'browse';
   private entityKind: EntityFilterKind = 'all';
   private tagFilterMode: TagFilterMode = 'any';
-  private tagListHidden = false;
   private selectedFilterTagIds = new Set<string>();
   private searchQuery = '';
+  private browseVisibleLimit = BROWSE_PAGE_SIZE;
+  private manageTagSearch = '';
+  private manageTagVisibleLimit = MANAGE_TAGS_PAGE_SIZE;
 
   private selectedItemKeys = new Set<string>();
   private bulkTagIds = new Set<string>();
@@ -103,9 +108,9 @@ export class TagManagerPanelView {
   private readonly shell: HTMLElement;
   private readonly statusArea: HTMLElement;
   private readonly bodyArea: HTMLElement;
+  private readonly browseTagList: TagListWidget;
   private browseListArea: HTMLElement | null = null;
   private bulkBarArea: HTMLElement | null = null;
-  private filterChipsArea: HTMLElement | null = null;
 
   constructor(
     private readonly root: HTMLElement,
@@ -118,6 +123,27 @@ export class TagManagerPanelView {
     this.shell.appendChild(this.statusArea);
     this.shell.appendChild(this.bodyArea);
     this.root.appendChild(this.shell);
+
+    this.browseTagList = new TagListWidget({
+      onToggleTag: (tagId) => {
+        if (this.selectedFilterTagIds.has(tagId)) {
+          this.selectedFilterTagIds.delete(tagId);
+        } else {
+          this.selectedFilterTagIds.add(tagId);
+        }
+        this.browseVisibleLimit = BROWSE_PAGE_SIZE;
+        this.updateBrowseDynamicRegions();
+      },
+      onManageTags: () => this.actions.onOpenCategoryManager(),
+      onClearSelection: () => {
+        this.selectedFilterTagIds.clear();
+        this.tagFilterMode = 'any';
+        this.searchQuery = '';
+        this.browseVisibleLimit = BROWSE_PAGE_SIZE;
+        this.renderAll();
+      },
+    });
+
     this.renderAll();
   }
 
@@ -214,7 +240,6 @@ export class TagManagerPanelView {
     clearChildren(this.bodyArea);
     this.browseListArea = null;
     this.bulkBarArea = null;
-    this.filterChipsArea = null;
 
     const cleanupIssueCount = this.snapshot
       ? this.snapshot.cleanupReport.unusedTagIds.length +
@@ -334,6 +359,7 @@ export class TagManagerPanelView {
               className: `ltm-chip-btn ${this.entityKind === kind ? 'is-selected' : ''}`,
               onClick: () => {
                 this.entityKind = kind;
+                this.browseVisibleLimit = BROWSE_PAGE_SIZE;
                 this.renderAll();
               },
             },
@@ -351,6 +377,7 @@ export class TagManagerPanelView {
           onChange: (e) => {
             const val = (e.target as HTMLSelectElement).value as TagFilterMode;
             this.tagFilterMode = val;
+            this.browseVisibleLimit = BROWSE_PAGE_SIZE;
             this.updateBrowseDynamicRegions();
           },
         },
@@ -369,14 +396,14 @@ export class TagManagerPanelView {
       value: this.searchQuery,
       onInput: (e) => {
         this.searchQuery = (e.target as HTMLInputElement).value;
+        this.browseVisibleLimit = BROWSE_PAGE_SIZE;
         this.updateBrowseDynamicRegions();
       },
     });
     controlsCard.appendChild(searchInput);
 
-    // Category-grouped Tag List (with Hide/Show & Manage tags)
-    this.filterChipsArea = el('div');
-    controlsCard.appendChild(this.filterChipsArea);
+    // Category-grouped Tag List (with compact scroll, search, Hide/Show & Manage tags)
+    controlsCard.appendChild(this.browseTagList.element);
 
     this.bodyArea.appendChild(controlsCard);
 
@@ -391,43 +418,20 @@ export class TagManagerPanelView {
 
   private updateBrowseDynamicRegions(): void {
     const snap = this.snapshot;
-    if (!snap || !this.browseListArea || !this.bulkBarArea || !this.filterChipsArea) return;
+    if (!snap || !this.browseListArea || !this.bulkBarArea) return;
 
     // 1. Tag List section (ordered by categories with divider symbols)
-    clearChildren(this.filterChipsArea);
-    this.filterChipsArea.appendChild(
-      buildTagListSection({
-        tags: snap.tags,
-        categories: snap.categories,
-        dividerSymbol: snap.settings.dividerSymbol,
-        selectedTagIds: this.selectedFilterTagIds,
-        hidden: this.tagListHidden,
-        disabled: this.tagFilterMode === 'untagged',
-        showClear:
-          this.selectedFilterTagIds.size > 0 ||
-          this.tagFilterMode === 'untagged' ||
-          this.searchQuery.trim().length > 0,
-        onToggleHidden: () => {
-          this.tagListHidden = !this.tagListHidden;
-          this.updateBrowseDynamicRegions();
-        },
-        onToggleTag: (tagId) => {
-          if (this.selectedFilterTagIds.has(tagId)) {
-            this.selectedFilterTagIds.delete(tagId);
-          } else {
-            this.selectedFilterTagIds.add(tagId);
-          }
-          this.updateBrowseDynamicRegions();
-        },
-        onManageTags: () => this.actions.onOpenCategoryManager(),
-        onClearSelection: () => {
-          this.selectedFilterTagIds.clear();
-          this.tagFilterMode = 'any';
-          this.searchQuery = '';
-          this.renderAll();
-        },
-      }),
-    );
+    this.browseTagList.update({
+      tags: snap.tags,
+      categories: snap.categories,
+      dividerSymbol: snap.settings.dividerSymbol,
+      selectedTagIds: this.selectedFilterTagIds,
+      disabled: this.tagFilterMode === 'untagged',
+      showClear:
+        this.selectedFilterTagIds.size > 0 ||
+        this.tagFilterMode === 'untagged' ||
+        this.searchQuery.trim().length > 0,
+    });
 
     const filtered = this.getFilteredItems(snap);
 
@@ -481,7 +485,7 @@ export class TagManagerPanelView {
     bulkWrap.appendChild(selectionControls);
 
     if (this.selectedItemKeys.size > 0) {
-      const bulkTagRow = el('div', { className: 'ltm-filter-pills' });
+      const bulkTagRow = el('div', { className: 'ltm-filter-pills ltm-chip-scroll' });
       for (const tag of snap.tags) {
         const active = this.bulkTagIds.has(tag.id);
         bulkTagRow.appendChild(
@@ -571,7 +575,8 @@ export class TagManagerPanelView {
     }
 
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
-    for (const item of filtered) {
+    const shownItems = filtered.slice(0, this.browseVisibleLimit);
+    for (const item of shownItems) {
       const ref: ItemTargetRef = { kind: item.kind, id: item.id };
       const key = itemKey(ref);
       const isChecked = this.selectedItemKeys.has(key);
@@ -635,6 +640,48 @@ export class TagManagerPanelView {
       );
 
       this.browseListArea.appendChild(card);
+    }
+
+    if (filtered.length > shownItems.length) {
+      this.browseListArea.appendChild(
+        el(
+          'div',
+          { className: 'ltm-load-more' },
+          el(
+            'span',
+            { className: 'ltm-item-subtitle' },
+            `Showing ${shownItems.length} of ${filtered.length} matching items`,
+          ),
+          el(
+            'div',
+            { className: 'ltm-row' },
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-sm',
+                onClick: () => {
+                  this.browseVisibleLimit += BROWSE_PAGE_SIZE;
+                  this.updateBrowseDynamicRegions();
+                },
+              },
+              'Show more',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-sm',
+                onClick: () => {
+                  this.browseVisibleLimit = filtered.length;
+                  this.updateBrowseDynamicRegions();
+                },
+              },
+              'Show all',
+            ),
+          ),
+        ),
+      );
     }
   }
 
@@ -854,7 +901,7 @@ export class TagManagerPanelView {
       ),
     );
 
-    // 2. Tag Directory
+    // 2. Tag Directory (searchable + paginated for large tag counts)
     const directoryCard = el(
       'section',
       { className: 'ltm-card' },
@@ -865,13 +912,35 @@ export class TagManagerPanelView {
       ),
     );
 
-    if (snap.tags.length === 0) {
-      directoryCard.appendChild(el('div', { className: 'ltm-empty' }, 'No tags created yet.'));
-    } else {
-      for (const tag of snap.tags) {
+    const directoryList = el('div', { className: 'ltm-item-list' });
+    const renderDirectoryList = () => {
+      clearChildren(directoryList);
+      if (snap.tags.length === 0) {
+        directoryList.appendChild(el('div', { className: 'ltm-empty' }, 'No tags created yet.'));
+        return;
+      }
+
+      const q = this.manageTagSearch.trim().toLowerCase();
+      const matchingTags = q
+        ? snap.tags.filter(
+            (t) =>
+              t.name.toLowerCase().includes(q) ||
+              (t.description && t.description.toLowerCase().includes(q)),
+          )
+        : snap.tags;
+
+      if (matchingTags.length === 0) {
+        directoryList.appendChild(
+          el('div', { className: 'ltm-empty' }, 'No tags match your search.'),
+        );
+        return;
+      }
+
+      const shownTags = matchingTags.slice(0, this.manageTagVisibleLimit);
+      for (const tag of shownTags) {
         const usage = snap.usageByTagId[tag.id] ?? { characters: 0, chats: 0, total: 0 };
         const catName = tag.categoryId ? categoriesById.get(tag.categoryId)?.name : null;
-        directoryCard.appendChild(
+        directoryList.appendChild(
           el(
             'div',
             { className: 'ltm-item-card' },
@@ -901,6 +970,7 @@ export class TagManagerPanelView {
                       this.selectedFilterTagIds.clear();
                       this.selectedFilterTagIds.add(tag.id);
                       this.tagFilterMode = 'any';
+                      this.browseVisibleLimit = BROWSE_PAGE_SIZE;
                       this.activeTab = 'browse';
                       this.renderAll();
                     },
@@ -945,7 +1015,52 @@ export class TagManagerPanelView {
           ),
         );
       }
+
+      if (matchingTags.length > shownTags.length) {
+        directoryList.appendChild(
+          el(
+            'div',
+            { className: 'ltm-load-more' },
+            el(
+              'span',
+              { className: 'ltm-item-subtitle' },
+              `Showing ${shownTags.length} of ${matchingTags.length} tags`,
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-sm',
+                onClick: () => {
+                  this.manageTagVisibleLimit += MANAGE_TAGS_PAGE_SIZE;
+                  renderDirectoryList();
+                },
+              },
+              'Show more',
+            ),
+          ),
+        );
+      }
+    };
+
+    if (snap.tags.length > 10 || this.manageTagSearch.length > 0) {
+      const tagSearchInput = el('input', {
+        type: 'search',
+        className: 'ltm-input ltm-input-sm',
+        value: this.manageTagSearch,
+        placeholder: 'Search tags...',
+        ariaLabel: 'Search all tags',
+        onInput: () => {
+          this.manageTagSearch = tagSearchInput.value;
+          this.manageTagVisibleLimit = MANAGE_TAGS_PAGE_SIZE;
+          renderDirectoryList();
+        },
+      });
+      directoryCard.appendChild(tagSearchInput);
     }
+
+    renderDirectoryList();
+    directoryCard.appendChild(directoryList);
     this.bodyArea.appendChild(directoryCard);
 
     // 3. Merge Tags Card
@@ -961,7 +1076,7 @@ export class TagManagerPanelView {
         ),
       );
 
-      const sourcePills = el('div', { className: 'ltm-filter-pills' });
+      const sourcePills = el('div', { className: 'ltm-filter-pills ltm-chip-scroll' });
       for (const tag of snap.tags) {
         const selected = this.mergeSourceIds.has(tag.id);
         sourcePills.appendChild(

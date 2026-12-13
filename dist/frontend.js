@@ -298,6 +298,9 @@ function createCategoryManagerModalController(ctx, actions) {
   let latestSnapshot = null;
   let draft = null;
   let errorText = null;
+  let tagSearchQuery = "";
+  const perCategoryLimit = new Map;
+  const CATEGORY_TAGS_PAGE_SIZE = 60;
   const render = () => {
     if (!activeModal)
       return;
@@ -365,12 +368,23 @@ function createCategoryManagerModalController(ctx, actions) {
     }, "Add category")));
     const buildTagRows = (categoryId, fallbackColor) => {
       const list = el("div", { className: "ltm-cat-list" });
-      const tagsInBucket = currentDraft.tags.filter((t) => categoryId === null ? t.categoryId === null : t.categoryId === categoryId).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+      const q = tagSearchQuery.trim().toLowerCase();
+      const tagsInBucket = currentDraft.tags.filter((t) => {
+        if (categoryId === null ? t.categoryId !== null : t.categoryId !== categoryId) {
+          return false;
+        }
+        if (!q)
+          return true;
+        return t.name.toLowerCase().includes(q) || t.description && t.description.toLowerCase().includes(q);
+      }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
       if (tagsInBucket.length === 0) {
-        list.appendChild(el("div", { className: "ltm-item-subtitle" }, "No tags in this category yet."));
+        list.appendChild(el("div", { className: "ltm-item-subtitle" }, q ? "No matching tags in this category." : "No tags in this category yet."));
         return list;
       }
-      for (const tag of tagsInBucket) {
+      const bucketKey = categoryId ?? "__uncategorized__";
+      const limit = perCategoryLimit.get(bucketKey) ?? CATEGORY_TAGS_PAGE_SIZE;
+      const shownTags = tagsInBucket.slice(0, limit);
+      for (const tag of shownTags) {
         const effectiveHex = sanitizeOptionalHexColor(tag.color) ?? sanitizeOptionalHexColor(fallbackColor) ?? DEFAULT_TAG_COLOR;
         const nameInput = el("input", {
           type: "text",
@@ -431,6 +445,16 @@ function createCategoryManagerModalController(ctx, actions) {
           }
         }, "×")), descInput));
       }
+      if (tagsInBucket.length > shownTags.length) {
+        list.appendChild(el("div", { className: "ltm-load-more" }, el("span", { className: "ltm-item-subtitle" }, `Showing ${shownTags.length} of ${tagsInBucket.length} tags`), el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-sm",
+          onClick: () => {
+            perCategoryLimit.set(bucketKey, limit + CATEGORY_TAGS_PAGE_SIZE);
+            render();
+          }
+        }, "Show more")));
+      }
       return list;
     };
     const buildAddTagRow = (categoryId) => {
@@ -478,92 +502,111 @@ function createCategoryManagerModalController(ctx, actions) {
       }, "Add tag"));
     };
     const catsContainer = el("div", { className: "ltm-cat-list" });
-    currentDraft.categories.forEach((cat, idx) => {
-      const catColorHex = sanitizeOptionalHexColor(cat.color) ?? DEFAULT_TAG_COLOR;
-      const catNameInput = el("input", {
-        type: "text",
-        className: "ltm-input ltm-input-sm",
-        value: cat.name,
-        ariaLabel: `Category name ${cat.name}`,
-        style: { flex: "1", minWidth: "120px" },
-        onInput: () => {
-          cat.name = catNameInput.value;
-        }
-      });
-      const catColorPicker = el("input", {
-        type: "color",
-        className: "ltm-color-picker",
-        value: catColorHex,
-        ariaLabel: `Category color for ${cat.name}`,
-        onInput: () => {
-          cat.color = catColorPicker.value.toLowerCase();
-          render();
-        }
-      });
-      const moveCategory = (delta) => {
-        const swapIdx = idx + delta;
-        if (swapIdx < 0 || swapIdx >= currentDraft.categories.length)
-          return;
-        const other = currentDraft.categories[swapIdx];
-        currentDraft.categories[swapIdx] = cat;
-        currentDraft.categories[idx] = other;
-        currentDraft.categories.forEach((c, order) => {
-          c.order = order;
+    const renderCategoryCards = () => {
+      clearChildren(catsContainer);
+      currentDraft.categories.forEach((cat, idx) => {
+        const catColorHex = sanitizeOptionalHexColor(cat.color) ?? DEFAULT_TAG_COLOR;
+        const catNameInput = el("input", {
+          type: "text",
+          className: "ltm-input ltm-input-sm",
+          value: cat.name,
+          ariaLabel: `Category name ${cat.name}`,
+          style: { flex: "1", minWidth: "120px" },
+          onInput: () => {
+            cat.name = catNameInput.value;
+          }
         });
-        render();
-      };
-      const card = el("section", { className: "ltm-cat-card" }, el("div", { className: "ltm-cat-head" }, catNameInput, catColorPicker, el("button", {
-        type: "button",
-        className: "ltm-btn ltm-btn-sm",
-        onClick: () => {
-          cat.color = null;
-          render();
-        }
-      }, "Default"), el("button", {
-        type: "button",
-        className: "ltm-btn ltm-btn-sm",
-        disabled: idx === 0,
-        onClick: () => moveCategory(-1)
-      }, "↑ Category"), el("button", {
-        type: "button",
-        className: "ltm-btn ltm-btn-sm",
-        disabled: idx === currentDraft.categories.length - 1,
-        onClick: () => moveCategory(1)
-      }, "↓ Category"), el("button", {
-        type: "button",
-        className: "ltm-btn ltm-btn-danger ltm-btn-sm",
-        onClick: () => {
-          currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== cat.id);
-          render();
-        }
-      }, "Delete all tags here"), el("button", {
-        type: "button",
-        className: "ltm-btn ltm-btn-danger ltm-btn-sm",
-        onClick: () => {
-          currentDraft.categories = currentDraft.categories.filter((c) => c.id !== cat.id);
+        const catColorPicker = el("input", {
+          type: "color",
+          className: "ltm-color-picker",
+          value: catColorHex,
+          ariaLabel: `Category color for ${cat.name}`,
+          onInput: () => {
+            cat.color = catColorPicker.value.toLowerCase();
+            render();
+          }
+        });
+        const moveCategory = (delta) => {
+          const swapIdx = idx + delta;
+          if (swapIdx < 0 || swapIdx >= currentDraft.categories.length)
+            return;
+          const other = currentDraft.categories[swapIdx];
+          currentDraft.categories[swapIdx] = cat;
+          currentDraft.categories[idx] = other;
           currentDraft.categories.forEach((c, order) => {
             c.order = order;
           });
-          for (const t of currentDraft.tags) {
-            if (t.categoryId === cat.id)
-              t.categoryId = null;
+          render();
+        };
+        const card = el("section", { className: "ltm-cat-card" }, el("div", { className: "ltm-cat-head" }, catNameInput, catColorPicker, el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-sm",
+          onClick: () => {
+            cat.color = null;
+            render();
           }
-          render();
+        }, "Default"), el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-sm",
+          disabled: idx === 0,
+          onClick: () => moveCategory(-1)
+        }, "↑ Category"), el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-sm",
+          disabled: idx === currentDraft.categories.length - 1,
+          onClick: () => moveCategory(1)
+        }, "↓ Category"), el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-danger ltm-btn-sm",
+          onClick: () => {
+            currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== cat.id);
+            render();
+          }
+        }, "Delete all tags here"), el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-danger ltm-btn-sm",
+          onClick: () => {
+            currentDraft.categories = currentDraft.categories.filter((c) => c.id !== cat.id);
+            currentDraft.categories.forEach((c, order) => {
+              c.order = order;
+            });
+            for (const t of currentDraft.tags) {
+              if (t.categoryId === cat.id)
+                t.categoryId = null;
+            }
+            render();
+          }
+        }, "Delete category")), buildAddTagRow(cat.id), buildTagRows(cat.id, catColorHex));
+        catsContainer.appendChild(card);
+      });
+      const uncategorizedTags = currentDraft.tags.filter((t) => t.categoryId === null);
+      if (uncategorizedTags.length > 0 || currentDraft.categories.length === 0) {
+        catsContainer.appendChild(el("section", { className: "ltm-cat-card" }, el("div", { className: "ltm-row-between" }, el("strong", null, "Uncategorized"), uncategorizedTags.length > 0 ? el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-danger ltm-btn-sm",
+          onClick: () => {
+            currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== null);
+            render();
+          }
+        }, "Delete all tags here") : null), buildAddTagRow(null), buildTagRows(null, DEFAULT_TAG_COLOR)));
+      }
+    };
+    if (currentDraft.tags.length > 10 || tagSearchQuery.length > 0) {
+      const searchTagsInput = el("input", {
+        type: "search",
+        className: "ltm-input ltm-input-sm",
+        value: tagSearchQuery,
+        placeholder: "Filter tags in manager...",
+        ariaLabel: "Filter tags in category manager",
+        onInput: () => {
+          tagSearchQuery = searchTagsInput.value;
+          perCategoryLimit.clear();
+          renderCategoryCards();
         }
-      }, "Delete category")), buildAddTagRow(cat.id), buildTagRows(cat.id, catColorHex));
-      catsContainer.appendChild(card);
-    });
-    const uncategorizedTags = currentDraft.tags.filter((t) => t.categoryId === null);
-    if (uncategorizedTags.length > 0 || currentDraft.categories.length === 0) {
-      catsContainer.appendChild(el("section", { className: "ltm-cat-card" }, el("div", { className: "ltm-row-between" }, el("strong", null, "Uncategorized"), uncategorizedTags.length > 0 ? el("button", {
-        type: "button",
-        className: "ltm-btn ltm-btn-danger ltm-btn-sm",
-        onClick: () => {
-          currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== null);
-          render();
-        }
-      }, "Delete all tags here") : null), buildAddTagRow(null), buildTagRows(null, DEFAULT_TAG_COLOR)));
+      });
+      root.appendChild(searchTagsInput);
     }
+    renderCategoryCards();
     root.appendChild(catsContainer);
     root.appendChild(el("div", { className: "ltm-cat-footer" }, el("button", {
       type: "button",
@@ -664,6 +707,8 @@ function createCategoryManagerModalController(ctx, actions) {
       latestSnapshot = snapshot;
       draft = snapshot ? createDraftFromSnapshot(snapshot) : null;
       errorText = null;
+      tagSearchQuery = "";
+      perCategoryLimit.clear();
       if (activeModal) {
         activeModal.dismiss();
         activeModal = null;
@@ -744,67 +789,173 @@ function renderGroupedTagPills(itemTagIds, tagsById, categories, dividerSymbol, 
   });
   return wrap;
 }
-function buildTagListSection(opts) {
-  const container = el("div", { className: "ltm-taglist" });
-  const header = el("div", { className: "ltm-taglist-header" }, el("h3", { className: "ltm-taglist-title" }, "Tag List"), el("div", { className: "ltm-row" }, opts.showClear ? el("button", {
-    type: "button",
-    className: "ltm-btn ltm-btn-sm",
-    onClick: () => opts.onClearSelection?.()
-  }, "Clear") : null, el("button", {
-    type: "button",
-    className: "ltm-btn ltm-btn-sm",
-    onClick: opts.onToggleHidden
-  }, opts.hidden ? "Show" : "Hide"), el("button", {
-    type: "button",
-    className: "ltm-btn ltm-btn-sm",
-    onClick: opts.onManageTags
-  }, "Manage tags")));
-  container.appendChild(header);
-  if (opts.hidden) {
-    return container;
-  }
-  const flow = el("div", { className: "ltm-taglist-flow" });
-  if (opts.tags.length === 0) {
-    flow.appendChild(el("span", { className: "ltm-item-subtitle" }, 'No tags yet. Click "Manage tags" to create categories and tags.'));
-    container.appendChild(flow);
-    return container;
-  }
-  const groups = groupTagsByCategory(opts.tags, opts.categories);
-  const symbol = sanitizeDividerSymbol(opts.dividerSymbol);
-  const selectedWithDesc = [];
-  groups.forEach((group, groupIndex) => {
-    if (groupIndex > 0) {
-      flow.appendChild(el("span", { className: "ltm-divider", ariaLabel: "Category divider" }, symbol));
-    }
-    for (const tag of group.tags) {
-      const selected = opts.selectedTagIds.has(tag.id);
-      if (selected && tag.description) {
-        selectedWithDesc.push(tag);
+
+class TagListWidget {
+  callbacks;
+  element;
+  hidden = false;
+  expanded = false;
+  tagFilterQuery = "";
+  lastState = null;
+  headerButtonsArea;
+  bodyArea;
+  searchWrap;
+  searchInput;
+  activeRow;
+  flowWrap;
+  descArea;
+  constructor(callbacks) {
+    this.callbacks = callbacks;
+    this.element = el("div", { className: "ltm-taglist" });
+    this.headerButtonsArea = el("div", { className: "ltm-row" });
+    this.element.appendChild(el("div", { className: "ltm-taglist-header" }, el("h3", { className: "ltm-taglist-title" }, "Tag List"), this.headerButtonsArea));
+    this.bodyArea = el("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } });
+    this.searchInput = el("input", {
+      type: "search",
+      className: "ltm-input ltm-input-sm",
+      placeholder: "Filter tags...",
+      ariaLabel: "Filter tag list",
+      onInput: () => {
+        this.tagFilterQuery = this.searchInput.value;
+        this.renderDynamic();
       }
-      const bg = selected ? "var(--ltm-bg)" : tag.effectiveColor;
-      const fg = selected ? "var(--ltm-text)" : getContrastingTextColor(tag.effectiveColor);
-      flow.appendChild(el("button", {
-        type: "button",
-        className: `ltm-taglist-pill ${selected ? "is-selected" : ""}`,
-        disabled: opts.disabled,
-        title: formatTagTooltip(tag),
-        style: {
-          backgroundColor: bg,
-          color: fg
-        },
-        onClick: () => opts.onToggleTag(tag.id)
-      }, tag.name));
-    }
-  });
-  container.appendChild(flow);
-  if (selectedWithDesc.length > 0) {
-    const descBox = el("div", { className: "ltm-desc-preview" });
-    for (const tag of selectedWithDesc) {
-      descBox.appendChild(el("div", null, el("strong", null, `${tag.name}: `), tag.description));
-    }
-    container.appendChild(descBox);
+    });
+    this.searchWrap = el("div", null, this.searchInput);
+    this.activeRow = el("div", { className: "ltm-filter-pills" });
+    this.flowWrap = el("div");
+    this.descArea = el("div");
+    this.bodyArea.appendChild(this.searchWrap);
+    this.bodyArea.appendChild(this.activeRow);
+    this.bodyArea.appendChild(this.flowWrap);
+    this.bodyArea.appendChild(this.descArea);
+    this.element.appendChild(this.bodyArea);
   }
-  return container;
+  update(state) {
+    this.lastState = state;
+    this.renderHeader(state);
+    this.renderDynamic();
+  }
+  isHidden() {
+    return this.hidden;
+  }
+  renderHeader(state) {
+    clearChildren(this.headerButtonsArea);
+    if (state.showClear) {
+      this.headerButtonsArea.appendChild(el("button", {
+        type: "button",
+        className: "ltm-btn ltm-btn-sm",
+        onClick: () => {
+          this.tagFilterQuery = "";
+          this.searchInput.value = "";
+          this.callbacks.onClearSelection?.();
+        }
+      }, "Clear"));
+    }
+    if (!this.hidden && state.tags.length > 8) {
+      this.headerButtonsArea.appendChild(el("button", {
+        type: "button",
+        className: "ltm-btn ltm-btn-sm",
+        onClick: () => {
+          this.expanded = !this.expanded;
+          this.renderHeader(state);
+          this.renderDynamic();
+        }
+      }, this.expanded ? "Compact" : "Expand"));
+    }
+    this.headerButtonsArea.appendChild(el("button", {
+      type: "button",
+      className: "ltm-btn ltm-btn-sm",
+      onClick: () => {
+        this.hidden = !this.hidden;
+        this.renderHeader(state);
+        this.renderDynamic();
+        this.callbacks.onVisibilityChange?.(this.hidden);
+      }
+    }, this.hidden ? "Show" : "Hide"));
+    this.headerButtonsArea.appendChild(el("button", {
+      type: "button",
+      className: "ltm-btn ltm-btn-sm",
+      onClick: this.callbacks.onManageTags
+    }, "Manage tags"));
+  }
+  renderDynamic() {
+    const state = this.lastState;
+    if (!state)
+      return;
+    this.bodyArea.style.display = this.hidden ? "none" : "flex";
+    if (this.hidden) {
+      clearChildren(this.activeRow);
+      clearChildren(this.flowWrap);
+      clearChildren(this.descArea);
+      return;
+    }
+    const showSearch = state.tags.length > 10 || this.tagFilterQuery.length > 0;
+    this.searchWrap.style.display = showSearch ? "block" : "none";
+    const tagsById = new Map(state.tags.map((t) => [t.id, t]));
+    clearChildren(this.activeRow);
+    const selectedWithDesc = [];
+    if (state.selectedTagIds.size > 0 && state.tags.length > 10) {
+      this.activeRow.style.display = "flex";
+      this.activeRow.appendChild(el("span", { className: "ltm-item-subtitle" }, "Active:"));
+      for (const id of state.selectedTagIds) {
+        const tag = tagsById.get(id);
+        if (!tag)
+          continue;
+        this.activeRow.appendChild(createTagPill(tag, () => this.callbacks.onToggleTag(tag.id)));
+      }
+    } else {
+      this.activeRow.style.display = "none";
+    }
+    clearChildren(this.flowWrap);
+    this.flowWrap.className = `ltm-taglist-flow ltm-taglist-scroll ${this.expanded ? "is-expanded" : ""}`;
+    if (state.tags.length === 0) {
+      this.flowWrap.appendChild(el("span", { className: "ltm-item-subtitle" }, 'No tags yet. Click "Manage tags" to create categories and tags.'));
+      clearChildren(this.descArea);
+      return;
+    }
+    const q = this.tagFilterQuery.trim().toLowerCase();
+    const visibleTags = q ? state.tags.filter((t) => t.name.toLowerCase().includes(q) || t.description && t.description.toLowerCase().includes(q)) : state.tags;
+    for (const id of state.selectedTagIds) {
+      const tag = tagsById.get(id);
+      if (tag && tag.description)
+        selectedWithDesc.push(tag);
+    }
+    if (visibleTags.length === 0) {
+      this.flowWrap.appendChild(el("span", { className: "ltm-item-subtitle" }, "No tags match your filter."));
+    } else {
+      const groups = groupTagsByCategory(visibleTags, state.categories);
+      const symbol = sanitizeDividerSymbol(state.dividerSymbol);
+      groups.forEach((group, groupIndex) => {
+        if (groupIndex > 0) {
+          this.flowWrap.appendChild(el("span", { className: "ltm-divider", ariaLabel: "Category divider" }, symbol));
+        }
+        for (const tag of group.tags) {
+          const selected = state.selectedTagIds.has(tag.id);
+          const bg = selected ? "var(--ltm-bg)" : tag.effectiveColor;
+          const fg = selected ? "var(--ltm-text)" : getContrastingTextColor(tag.effectiveColor);
+          this.flowWrap.appendChild(el("button", {
+            type: "button",
+            className: `ltm-taglist-pill ${selected ? "is-selected" : ""}`,
+            disabled: state.disabled,
+            title: formatTagTooltip(tag),
+            style: {
+              backgroundColor: bg,
+              color: fg
+            },
+            onClick: () => this.callbacks.onToggleTag(tag.id)
+          }, tag.name));
+        }
+      });
+    }
+    clearChildren(this.descArea);
+    if (selectedWithDesc.length > 0) {
+      const descBox = el("div", { className: "ltm-desc-preview" });
+      for (const tag of selectedWithDesc) {
+        descBox.appendChild(el("div", null, el("strong", null, `${tag.name}: `), tag.description));
+      }
+      this.descArea.appendChild(descBox);
+    }
+  }
 }
 
 // src/frontend/quick-tag-modal.ts
@@ -843,11 +994,21 @@ function buildTargetTagSection(opts) {
     }
     section.appendChild(descBox);
   }
-  const toggleWrap = el("div", { className: "ltm-filter-pills" });
-  if (opts.tags.length === 0) {
-    toggleWrap.appendChild(el("span", { className: "ltm-item-subtitle" }, "Create your first tag below."));
-  } else {
-    for (const tag of opts.tags) {
+  const toggleWrap = el("div", { className: "ltm-filter-pills ltm-chip-scroll" });
+  let filterText = "";
+  const renderToggleChips = () => {
+    clearChildren(toggleWrap);
+    if (opts.tags.length === 0) {
+      toggleWrap.appendChild(el("span", { className: "ltm-item-subtitle" }, "Create your first tag below."));
+      return;
+    }
+    const q = filterText.trim().toLowerCase();
+    const visible = q ? opts.tags.filter((t) => t.name.toLowerCase().includes(q) || t.description && t.description.toLowerCase().includes(q)) : opts.tags;
+    if (visible.length === 0) {
+      toggleWrap.appendChild(el("span", { className: "ltm-item-subtitle" }, "No tags match your filter."));
+      return;
+    }
+    for (const tag of visible) {
       const isSelected = assignedSet.has(tag.id);
       toggleWrap.appendChild(el("button", {
         type: "button",
@@ -862,7 +1023,21 @@ function buildTargetTagSection(opts) {
         style: { backgroundColor: tag.effectiveColor }
       }), tag.name));
     }
+  };
+  if (opts.tags.length > 12) {
+    const filterInput = el("input", {
+      type: "search",
+      className: "ltm-input ltm-input-sm",
+      placeholder: "Filter tags...",
+      ariaLabel: `Filter tags for ${opts.title}`,
+      onInput: () => {
+        filterText = filterInput.value;
+        renderToggleChips();
+      }
+    });
+    section.appendChild(filterInput);
   }
+  renderToggleChips();
   section.appendChild(toggleWrap);
   const createInput = el("input", {
     type: "text",
@@ -1000,12 +1175,35 @@ function createQuickTagModalController(ctx, actions) {
 }
 
 // src/frontend/inline-controls.ts
+var LANDING_RESULTS_PAGE_SIZE = 30;
 function createInlineControls(ctx, options) {
   let latestSnapshot = null;
   let landingContainer = null;
   let landingMountAttempted = false;
-  let landingHidden = false;
+  let landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
   const landingSelectedTagIds = new Set;
+  let landingResultsBox = null;
+  const landingTagList = new TagListWidget({
+    onToggleTag: (tagId) => {
+      if (landingSelectedTagIds.has(tagId)) {
+        landingSelectedTagIds.delete(tagId);
+      } else {
+        landingSelectedTagIds.add(tagId);
+      }
+      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
+      renderLandingTagList();
+    },
+    onManageTags: options.onOpenCategoryManager,
+    onClearSelection: () => {
+      landingSelectedTagIds.clear();
+      landingVisibleLimit = LANDING_RESULTS_PAGE_SIZE;
+      renderLandingTagList();
+    },
+    onVisibilityChange: () => {
+      if (latestSnapshot)
+        renderLandingResults(latestSnapshot);
+    }
+  });
   let inputBarAction = null;
   let inputBarClickUnsub = null;
   let charEditorTab = null;
@@ -1051,10 +1249,44 @@ function createInlineControls(ctx, options) {
     inputBarAction.setLabel(`Chat Tags (${combinedIds.length})`);
     inputBarAction.setSubtitle(preview || `${combinedIds.length} tag(s) assigned`);
   };
+  const renderLandingResults = (snap) => {
+    if (!landingResultsBox)
+      return;
+    clearChildren(landingResultsBox);
+    if (landingTagList.isHidden() || landingSelectedTagIds.size === 0) {
+      landingResultsBox.style.display = "none";
+      return;
+    }
+    landingResultsBox.style.display = "flex";
+    const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
+    const items = filterBrowseItems(toBrowseItems(snap.characters, []), tagsById, {
+      entityKind: "character",
+      tagFilterMode: "all",
+      selectedTagIds: Array.from(landingSelectedTagIds),
+      searchQuery: ""
+    });
+    if (items.length === 0) {
+      landingResultsBox.appendChild(el("div", { className: "ltm-empty" }, "No characters match all selected tags."));
+      return;
+    }
+    const shown = items.slice(0, landingVisibleLimit);
+    for (const item of shown) {
+      landingResultsBox.appendChild(el("div", { className: "ltm-item-card" }, el("div", { className: "ltm-row-between" }, el("strong", null, item.title), el("span", { className: "ltm-item-subtitle" }, `${item.tagIds.length} tag(s)`)), renderGroupedTagPills(item.tagIds, tagsById, snap.categories, snap.settings.dividerSymbol)));
+    }
+    if (items.length > shown.length) {
+      landingResultsBox.appendChild(el("div", { className: "ltm-load-more" }, el("span", { className: "ltm-item-subtitle" }, `Showing ${shown.length} of ${items.length} characters`), el("button", {
+        type: "button",
+        className: "ltm-btn ltm-btn-sm",
+        onClick: () => {
+          landingVisibleLimit += LANDING_RESULTS_PAGE_SIZE;
+          renderLandingResults(snap);
+        }
+      }, "Show more")));
+    }
+  };
   const renderLandingTagList = () => {
     if (disposed || !landingContainer)
       return;
-    clearChildren(landingContainer);
     const snap = latestSnapshot;
     if (!snap)
       return;
@@ -1063,51 +1295,20 @@ function createInlineControls(ctx, options) {
       if (!validIds.has(id))
         landingSelectedTagIds.delete(id);
     }
-    const wrap = el("div", { className: "ltm-landing-wrap" });
-    wrap.appendChild(buildTagListSection({
+    if (!landingResultsBox || !landingContainer.contains(landingTagList.element)) {
+      clearChildren(landingContainer);
+      landingResultsBox = el("div", { className: "ltm-item-list" });
+      const wrap = el("div", { className: "ltm-landing-wrap" }, landingTagList.element, landingResultsBox);
+      landingContainer.appendChild(wrap);
+    }
+    landingTagList.update({
       tags: snap.tags,
       categories: snap.categories,
       dividerSymbol: snap.settings.dividerSymbol,
       selectedTagIds: landingSelectedTagIds,
-      hidden: landingHidden,
-      showClear: landingSelectedTagIds.size > 0,
-      onToggleHidden: () => {
-        landingHidden = !landingHidden;
-        renderLandingTagList();
-      },
-      onToggleTag: (tagId) => {
-        if (landingSelectedTagIds.has(tagId)) {
-          landingSelectedTagIds.delete(tagId);
-        } else {
-          landingSelectedTagIds.add(tagId);
-        }
-        renderLandingTagList();
-      },
-      onManageTags: options.onOpenCategoryManager,
-      onClearSelection: () => {
-        landingSelectedTagIds.clear();
-        renderLandingTagList();
-      }
-    }));
-    if (!landingHidden && landingSelectedTagIds.size > 0) {
-      const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
-      const items = filterBrowseItems(toBrowseItems(snap.characters, []), tagsById, {
-        entityKind: "character",
-        tagFilterMode: "all",
-        selectedTagIds: Array.from(landingSelectedTagIds),
-        searchQuery: ""
-      });
-      const resultsBox = el("div", { className: "ltm-item-list" });
-      if (items.length === 0) {
-        resultsBox.appendChild(el("div", { className: "ltm-empty" }, "No characters match all selected tags."));
-      } else {
-        for (const item of items) {
-          resultsBox.appendChild(el("div", { className: "ltm-item-card" }, el("div", { className: "ltm-row-between" }, el("strong", null, item.title), el("span", { className: "ltm-item-subtitle" }, `${item.tagIds.length} tag(s)`)), renderGroupedTagPills(item.tagIds, tagsById, snap.categories, snap.settings.dividerSymbol)));
-        }
-      }
-      wrap.appendChild(resultsBox);
-    }
-    landingContainer.appendChild(wrap);
+      showClear: landingSelectedTagIds.size > 0
+    });
+    renderLandingResults(snap);
   };
   const ensureMounts = () => {
     const nextLanding = tryMount("landing_characters", landingContainer);
@@ -1679,6 +1880,36 @@ var TAG_MANAGER_CSS = `
   gap: 6px;
 }
 
+.ltm-taglist-scroll {
+  max-height: 152px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 4px 2px;
+}
+
+.ltm-taglist-scroll.is-expanded {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.ltm-chip-scroll {
+  max-height: 184px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 2px 0;
+}
+
+.ltm-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 2px;
+}
+
 .ltm-divider {
   display: inline-flex;
   align-items: center;
@@ -1828,6 +2059,10 @@ var TAG_MANAGER_CSS = `
     padding: calc(env(safe-area-inset-top, 0px) + 8px) 8px calc(var(--ltm-keyboard-inset) + 12px);
   }
 
+  .ltm-taglist-scroll {
+    max-height: 132px;
+  }
+
   .ltm-btn {
     min-height: 36px;
   }
@@ -1839,6 +2074,8 @@ var TAG_MANAGER_CSS = `
 `;
 
 // src/frontend/tag-manager-panel.ts
+var BROWSE_PAGE_SIZE = 40;
+var MANAGE_TAGS_PAGE_SIZE = 50;
 function itemKey(ref) {
   return `${ref.kind}:${ref.id}`;
 }
@@ -1861,9 +2098,11 @@ class TagManagerPanelView {
   activeTab = "browse";
   entityKind = "all";
   tagFilterMode = "any";
-  tagListHidden = false;
   selectedFilterTagIds = new Set;
   searchQuery = "";
+  browseVisibleLimit = BROWSE_PAGE_SIZE;
+  manageTagSearch = "";
+  manageTagVisibleLimit = MANAGE_TAGS_PAGE_SIZE;
   selectedItemKeys = new Set;
   bulkTagIds = new Set;
   mergeSourceIds = new Set;
@@ -1879,9 +2118,9 @@ class TagManagerPanelView {
   shell;
   statusArea;
   bodyArea;
+  browseTagList;
   browseListArea = null;
   bulkBarArea = null;
-  filterChipsArea = null;
   constructor(root, ctx, actions) {
     this.root = root;
     this.ctx = ctx;
@@ -1892,6 +2131,25 @@ class TagManagerPanelView {
     this.shell.appendChild(this.statusArea);
     this.shell.appendChild(this.bodyArea);
     this.root.appendChild(this.shell);
+    this.browseTagList = new TagListWidget({
+      onToggleTag: (tagId) => {
+        if (this.selectedFilterTagIds.has(tagId)) {
+          this.selectedFilterTagIds.delete(tagId);
+        } else {
+          this.selectedFilterTagIds.add(tagId);
+        }
+        this.browseVisibleLimit = BROWSE_PAGE_SIZE;
+        this.updateBrowseDynamicRegions();
+      },
+      onManageTags: () => this.actions.onOpenCategoryManager(),
+      onClearSelection: () => {
+        this.selectedFilterTagIds.clear();
+        this.tagFilterMode = "any";
+        this.searchQuery = "";
+        this.browseVisibleLimit = BROWSE_PAGE_SIZE;
+        this.renderAll();
+      }
+    });
     this.renderAll();
   }
   setKeyboardInset(insetBottom) {
@@ -1968,7 +2226,6 @@ class TagManagerPanelView {
     clearChildren(this.bodyArea);
     this.browseListArea = null;
     this.bulkBarArea = null;
-    this.filterChipsArea = null;
     const cleanupIssueCount = this.snapshot ? this.snapshot.cleanupReport.unusedTagIds.length + this.snapshot.cleanupReport.duplicateGroups.length + this.snapshot.cleanupReport.orphanedChatIds.length : 0;
     const header = el("div", { className: "ltm-header" }, el("div", { className: "ltm-tabs", role: "tablist", ariaLabel: "Tag Manager views" }, el("button", {
       type: "button",
@@ -2032,6 +2289,7 @@ class TagManagerPanelView {
         className: `ltm-chip-btn ${this.entityKind === kind ? "is-selected" : ""}`,
         onClick: () => {
           this.entityKind = kind;
+          this.browseVisibleLimit = BROWSE_PAGE_SIZE;
           this.renderAll();
         }
       }, label);
@@ -2043,6 +2301,7 @@ class TagManagerPanelView {
       onChange: (e) => {
         const val = e.target.value;
         this.tagFilterMode = val;
+        this.browseVisibleLimit = BROWSE_PAGE_SIZE;
         this.updateBrowseDynamicRegions();
       }
     }, el("option", { value: "any" }, "Match: Any tag"), el("option", { value: "all" }, "Match: All tags"), el("option", { value: "untagged" }, "Untagged only")));
@@ -2055,12 +2314,12 @@ class TagManagerPanelView {
       value: this.searchQuery,
       onInput: (e) => {
         this.searchQuery = e.target.value;
+        this.browseVisibleLimit = BROWSE_PAGE_SIZE;
         this.updateBrowseDynamicRegions();
       }
     });
     controlsCard.appendChild(searchInput);
-    this.filterChipsArea = el("div");
-    controlsCard.appendChild(this.filterChipsArea);
+    controlsCard.appendChild(this.browseTagList.element);
     this.bodyArea.appendChild(controlsCard);
     this.bulkBarArea = el("div");
     this.bodyArea.appendChild(this.bulkBarArea);
@@ -2070,37 +2329,16 @@ class TagManagerPanelView {
   }
   updateBrowseDynamicRegions() {
     const snap = this.snapshot;
-    if (!snap || !this.browseListArea || !this.bulkBarArea || !this.filterChipsArea)
+    if (!snap || !this.browseListArea || !this.bulkBarArea)
       return;
-    clearChildren(this.filterChipsArea);
-    this.filterChipsArea.appendChild(buildTagListSection({
+    this.browseTagList.update({
       tags: snap.tags,
       categories: snap.categories,
       dividerSymbol: snap.settings.dividerSymbol,
       selectedTagIds: this.selectedFilterTagIds,
-      hidden: this.tagListHidden,
       disabled: this.tagFilterMode === "untagged",
-      showClear: this.selectedFilterTagIds.size > 0 || this.tagFilterMode === "untagged" || this.searchQuery.trim().length > 0,
-      onToggleHidden: () => {
-        this.tagListHidden = !this.tagListHidden;
-        this.updateBrowseDynamicRegions();
-      },
-      onToggleTag: (tagId) => {
-        if (this.selectedFilterTagIds.has(tagId)) {
-          this.selectedFilterTagIds.delete(tagId);
-        } else {
-          this.selectedFilterTagIds.add(tagId);
-        }
-        this.updateBrowseDynamicRegions();
-      },
-      onManageTags: () => this.actions.onOpenCategoryManager(),
-      onClearSelection: () => {
-        this.selectedFilterTagIds.clear();
-        this.tagFilterMode = "any";
-        this.searchQuery = "";
-        this.renderAll();
-      }
-    }));
+      showClear: this.selectedFilterTagIds.size > 0 || this.tagFilterMode === "untagged" || this.searchQuery.trim().length > 0
+    });
     const filtered = this.getFilteredItems(snap);
     clearChildren(this.bulkBarArea);
     const bulkWrap = el("div", {
@@ -2125,7 +2363,7 @@ class TagManagerPanelView {
     }, "Clear Selection") : null);
     bulkWrap.appendChild(selectionControls);
     if (this.selectedItemKeys.size > 0) {
-      const bulkTagRow = el("div", { className: "ltm-filter-pills" });
+      const bulkTagRow = el("div", { className: "ltm-filter-pills ltm-chip-scroll" });
       for (const tag of snap.tags) {
         const active = this.bulkTagIds.has(tag.id);
         bulkTagRow.appendChild(el("button", {
@@ -2180,7 +2418,8 @@ class TagManagerPanelView {
       return;
     }
     const tagsById = new Map(snap.tags.map((t) => [t.id, t]));
-    for (const item of filtered) {
+    const shownItems = filtered.slice(0, this.browseVisibleLimit);
+    for (const item of shownItems) {
       const ref = { kind: item.kind, id: item.id };
       const key = itemKey(ref);
       const isChecked = this.selectedItemKeys.has(key);
@@ -2207,6 +2446,23 @@ class TagManagerPanelView {
         }
       }, "+ Tag"))), pillsRow);
       this.browseListArea.appendChild(card);
+    }
+    if (filtered.length > shownItems.length) {
+      this.browseListArea.appendChild(el("div", { className: "ltm-load-more" }, el("span", { className: "ltm-item-subtitle" }, `Showing ${shownItems.length} of ${filtered.length} matching items`), el("div", { className: "ltm-row" }, el("button", {
+        type: "button",
+        className: "ltm-btn ltm-btn-sm",
+        onClick: () => {
+          this.browseVisibleLimit += BROWSE_PAGE_SIZE;
+          this.updateBrowseDynamicRegions();
+        }
+      }, "Show more"), el("button", {
+        type: "button",
+        className: "ltm-btn ltm-btn-sm",
+        onClick: () => {
+          this.browseVisibleLimit = filtered.length;
+          this.updateBrowseDynamicRegions();
+        }
+      }, "Show all"))));
     }
   }
   openItemTagModal(ref) {
@@ -2352,19 +2608,31 @@ class TagManagerPanelView {
       onClick: handleCreate
     }, "Create Tag"))));
     const directoryCard = el("section", { className: "ltm-card" }, el("div", { className: "ltm-row-between" }, el("h3", { className: "ltm-section-title" }, `All Tags (${snap.tags.length})`)));
-    if (snap.tags.length === 0) {
-      directoryCard.appendChild(el("div", { className: "ltm-empty" }, "No tags created yet."));
-    } else {
-      for (const tag of snap.tags) {
+    const directoryList = el("div", { className: "ltm-item-list" });
+    const renderDirectoryList = () => {
+      clearChildren(directoryList);
+      if (snap.tags.length === 0) {
+        directoryList.appendChild(el("div", { className: "ltm-empty" }, "No tags created yet."));
+        return;
+      }
+      const q = this.manageTagSearch.trim().toLowerCase();
+      const matchingTags = q ? snap.tags.filter((t) => t.name.toLowerCase().includes(q) || t.description && t.description.toLowerCase().includes(q)) : snap.tags;
+      if (matchingTags.length === 0) {
+        directoryList.appendChild(el("div", { className: "ltm-empty" }, "No tags match your search."));
+        return;
+      }
+      const shownTags = matchingTags.slice(0, this.manageTagVisibleLimit);
+      for (const tag of shownTags) {
         const usage = snap.usageByTagId[tag.id] ?? { characters: 0, chats: 0, total: 0 };
         const catName = tag.categoryId ? categoriesById.get(tag.categoryId)?.name : null;
-        directoryCard.appendChild(el("div", { className: "ltm-item-card" }, el("div", { className: "ltm-row-between" }, el("div", { className: "ltm-row", style: { minWidth: "0", flex: "1" } }, createTagPill(tag, null), catName ? el("span", { className: "ltm-kind-badge" }, catName) : null, el("span", { className: "ltm-item-subtitle" }, `${usage.characters} char · ${usage.chats} chat`)), el("div", { className: "ltm-row" }, el("button", {
+        directoryList.appendChild(el("div", { className: "ltm-item-card" }, el("div", { className: "ltm-row-between" }, el("div", { className: "ltm-row", style: { minWidth: "0", flex: "1" } }, createTagPill(tag, null), catName ? el("span", { className: "ltm-kind-badge" }, catName) : null, el("span", { className: "ltm-item-subtitle" }, `${usage.characters} char · ${usage.chats} chat`)), el("div", { className: "ltm-row" }, el("button", {
           type: "button",
           className: "ltm-btn ltm-btn-sm",
           onClick: () => {
             this.selectedFilterTagIds.clear();
             this.selectedFilterTagIds.add(tag.id);
             this.tagFilterMode = "any";
+            this.browseVisibleLimit = BROWSE_PAGE_SIZE;
             this.activeTab = "browse";
             this.renderAll();
           }
@@ -2390,11 +2658,38 @@ class TagManagerPanelView {
           }
         }, "Delete"))), tag.description ? el("div", { className: "ltm-item-subtitle" }, tag.description) : null));
       }
+      if (matchingTags.length > shownTags.length) {
+        directoryList.appendChild(el("div", { className: "ltm-load-more" }, el("span", { className: "ltm-item-subtitle" }, `Showing ${shownTags.length} of ${matchingTags.length} tags`), el("button", {
+          type: "button",
+          className: "ltm-btn ltm-btn-sm",
+          onClick: () => {
+            this.manageTagVisibleLimit += MANAGE_TAGS_PAGE_SIZE;
+            renderDirectoryList();
+          }
+        }, "Show more")));
+      }
+    };
+    if (snap.tags.length > 10 || this.manageTagSearch.length > 0) {
+      const tagSearchInput = el("input", {
+        type: "search",
+        className: "ltm-input ltm-input-sm",
+        value: this.manageTagSearch,
+        placeholder: "Search tags...",
+        ariaLabel: "Search all tags",
+        onInput: () => {
+          this.manageTagSearch = tagSearchInput.value;
+          this.manageTagVisibleLimit = MANAGE_TAGS_PAGE_SIZE;
+          renderDirectoryList();
+        }
+      });
+      directoryCard.appendChild(tagSearchInput);
     }
+    renderDirectoryList();
+    directoryCard.appendChild(directoryList);
     this.bodyArea.appendChild(directoryCard);
     if (snap.tags.length >= 2) {
       const mergeCard = el("section", { className: "ltm-card" }, el("h3", { className: "ltm-section-title" }, "Merge Tags"), el("div", { className: "ltm-item-subtitle" }, "Select source tags to fold into a single target tag."));
-      const sourcePills = el("div", { className: "ltm-filter-pills" });
+      const sourcePills = el("div", { className: "ltm-filter-pills ltm-chip-scroll" });
       for (const tag of snap.tags) {
         const selected = this.mergeSourceIds.has(tag.id);
         sourcePills.appendChild(el("button", {
@@ -2780,7 +3075,11 @@ function initTagManagerFrontend(ctx) {
   });
   disposers.add(() => categoryModal.close());
   const panel = new TagManagerPanelView(drawerTab.root, ctx, {
-    onRefresh: () => runAction((requestId) => ({ type: "ltm:get_snapshot", requestId })),
+    onRefresh: () => runAction((requestId) => ({
+      type: "ltm:get_snapshot",
+      requestId,
+      forceRefresh: true
+    })),
     onOpenCategoryManager: () => categoryModal.open(latestSnapshot),
     onCreateTag: (name, color, categoryId, description) => runAction((requestId) => ({
       type: "ltm:create_tag",
@@ -2881,11 +3180,25 @@ function initTagManagerFrontend(ctx) {
     }
   }));
   disposers.add(drawerTab.onActivate(() => {
-    runAction((requestId) => ({ type: "ltm:get_snapshot", requestId }));
+    if (!latestSnapshot) {
+      runAction((requestId) => ({ type: "ltm:get_snapshot", requestId }));
+    }
   }));
   disposers.add(ctx.events.on("CHAT_SWITCHED", () => {
     inlineControls.refreshActiveContext();
     updateTabBadge();
+    const { chatId, characterId } = ctx.getActiveChat();
+    if (latestSnapshot) {
+      const missingChat = chatId && !latestSnapshot.chats.some((c) => c.id === chatId);
+      const missingChar = characterId && !latestSnapshot.characters.some((c) => c.id === characterId);
+      if (missingChat || missingChar) {
+        runAction((requestId) => ({
+          type: "ltm:get_snapshot",
+          requestId,
+          forceRefresh: true
+        }));
+      }
+    }
   }));
   disposers.add(ctx.events.on("CHAT_CHANGED", () => {
     inlineControls.refreshActiveContext();

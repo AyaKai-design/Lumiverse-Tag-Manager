@@ -447,6 +447,36 @@ export const TAG_MANAGER_CSS = `
   gap: 6px;
 }
 
+.ltm-taglist-scroll {
+  max-height: 152px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 4px 2px;
+}
+
+.ltm-taglist-scroll.is-expanded {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.ltm-chip-scroll {
+  max-height: 184px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: 2px 0;
+}
+
+.ltm-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 2px;
+}
+
 .ltm-divider {
   display: inline-flex;
   align-items: center;
@@ -594,6 +624,10 @@ export const TAG_MANAGER_CSS = `
 @media (max-width: 480px) {
   .ltm-root {
     padding: calc(env(safe-area-inset-top, 0px) + 8px) 8px calc(var(--ltm-keyboard-inset) + 12px);
+  }
+
+  .ltm-taglist-scroll {
+    max-height: 132px;
   }
 
   .ltm-btn {

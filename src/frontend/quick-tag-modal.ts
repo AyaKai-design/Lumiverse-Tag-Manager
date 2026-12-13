@@ -72,13 +72,34 @@ export function buildTargetTagSection(opts: TargetTagSectionOptions): HTMLElemen
     section.appendChild(descBox);
   }
 
-  const toggleWrap = el('div', { className: 'ltm-filter-pills' });
-  if (opts.tags.length === 0) {
-    toggleWrap.appendChild(
-      el('span', { className: 'ltm-item-subtitle' }, 'Create your first tag below.'),
-    );
-  } else {
-    for (const tag of opts.tags) {
+  const toggleWrap = el('div', { className: 'ltm-filter-pills ltm-chip-scroll' });
+  let filterText = '';
+
+  const renderToggleChips = () => {
+    clearChildren(toggleWrap);
+    if (opts.tags.length === 0) {
+      toggleWrap.appendChild(
+        el('span', { className: 'ltm-item-subtitle' }, 'Create your first tag below.'),
+      );
+      return;
+    }
+    const q = filterText.trim().toLowerCase();
+    const visible = q
+      ? opts.tags.filter(
+          (t) =>
+            t.name.toLowerCase().includes(q) ||
+            (t.description && t.description.toLowerCase().includes(q)),
+        )
+      : opts.tags;
+
+    if (visible.length === 0) {
+      toggleWrap.appendChild(
+        el('span', { className: 'ltm-item-subtitle' }, 'No tags match your filter.'),
+      );
+      return;
+    }
+
+    for (const tag of visible) {
       const isSelected = assignedSet.has(tag.id);
       toggleWrap.appendChild(
         el(
@@ -100,7 +121,23 @@ export function buildTargetTagSection(opts: TargetTagSectionOptions): HTMLElemen
         ),
       );
     }
+  };
+
+  if (opts.tags.length > 12) {
+    const filterInput = el('input', {
+      type: 'search',
+      className: 'ltm-input ltm-input-sm',
+      placeholder: 'Filter tags...',
+      ariaLabel: `Filter tags for ${opts.title}`,
+      onInput: () => {
+        filterText = filterInput.value;
+        renderToggleChips();
+      },
+    });
+    section.appendChild(filterInput);
   }
+
+  renderToggleChips();
   section.appendChild(toggleWrap);
 
   const createInput = el('input', {

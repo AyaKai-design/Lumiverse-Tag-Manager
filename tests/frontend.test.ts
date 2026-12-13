@@ -474,4 +474,50 @@ describe('Tag Manager frontend + mock Lumiverse host', () => {
     disposeFrontend();
     disposeBackend();
   });
+
+  test('paginates large character/chat lists and provides Tag List filter + Expand/Compact controls for mobile', async () => {
+    const manyChars = Array.from({ length: 55 }, (_, i) =>
+      makeChar(`c-${i}`, `Character ${i}`, i < 14 ? [`Tag-${i}`] : []),
+    );
+    const host = createMockLumiverseHost({
+      characters: manyChars,
+      chats: [],
+    });
+
+    const disposeBackend = initTagManagerBackend(host.spindle);
+    const disposeFrontend = setup(host.ctx);
+    await tick(40);
+
+    const drawerRoot = host.drawerTabs[0]!.handle.root;
+    // Browse caps initial render at 40 cards instead of all 55
+    expect(drawerRoot.querySelectorAll('.ltm-item-card')).toHaveLength(40);
+    expect(drawerRoot.textContent).toContain('Showing 40 of 55 matching items');
+
+    const showMoreBtn = Array.from(drawerRoot.querySelectorAll('button')).find((b) =>
+      b.textContent === 'Show more',
+    ) as HTMLButtonElement;
+    showMoreBtn.click();
+    await tick();
+    expect(drawerRoot.querySelectorAll('.ltm-item-card')).toHaveLength(55);
+
+    // Landing Tag List with >10 tags has Filter tags... and Expand/Compact toggle
+    const landingMount = host.mountNodes.get('landing_characters')!;
+    const expandBtn = Array.from(landingMount.querySelectorAll('button')).find((b) =>
+      b.textContent === 'Expand',
+    ) as HTMLButtonElement;
+    expect(expandBtn).toBeDefined();
+    expandBtn.click();
+    await tick();
+    expect(landingMount.querySelector('.ltm-taglist-scroll.is-expanded')).not.toBeNull();
+
+    const tagFilterInput = landingMount.querySelector('input[aria-label="Filter tag list"]') as HTMLInputElement;
+    tagFilterInput.value = 'Tag-12';
+    tagFilterInput.dispatchEvent(new Event('input'));
+    await tick();
+    const visiblePills = Array.from(landingMount.querySelectorAll('.ltm-taglist-pill'));
+    expect(visiblePills.map((p) => p.textContent)).toEqual(['Tag-12']);
+
+    disposeFrontend();
+    disposeBackend();
+  });
 });

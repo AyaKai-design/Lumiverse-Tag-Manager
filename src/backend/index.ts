@@ -49,7 +49,9 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
       try {
         switch (payload.type) {
           case 'ltm:get_snapshot': {
-            const snapshot = await store.getSnapshot(userId);
+            const snapshot = await store.getSnapshot(userId, {
+              forceRefresh: Boolean(payload.forceRefresh),
+            });
             sendReply({ type: 'ltm:snapshot', requestId, snapshot }, userId, frontendSessionId);
             break;
           }
@@ -302,22 +304,26 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
 
   disposers.push(
     spindle.permissions.onChanged(() => {
+      store.invalidateCache(undefined, 'all');
       void pushSnapshot();
     }),
   );
 
   disposers.push(
     spindle.on('CHARACTER_EDITED', (_payload, userId) => {
+      store.invalidateCache(userId, 'characters');
       void pushSnapshot(userId);
     }),
   );
   disposers.push(
     spindle.on('CHARACTER_DELETED', (_payload, userId) => {
+      store.invalidateCache(userId, 'characters');
       void pushSnapshot(userId);
     }),
   );
   disposers.push(
     spindle.on('CHARACTER_DUPLICATED', (_payload, userId) => {
+      store.invalidateCache(userId, 'characters');
       void pushSnapshot(userId);
     }),
   );
@@ -327,6 +333,7 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
         ? payload.changedFields
         : null;
       if (!changed || changed.includes('name')) {
+        store.invalidateCache(userId, 'chats');
         void pushSnapshot(userId);
       }
     }),
@@ -334,6 +341,7 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
   disposers.push(
     spindle.on('CHAT_FORKED', async (payload: ChatForkedPayloadDTO, userId) => {
       try {
+        store.invalidateCache(userId, 'chats');
         const snapshot = await store.inheritChatTagsOnFork(
           payload.sourceChatId,
           payload.forkedChatId,
@@ -346,6 +354,15 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
         spindle.log.warn(
           `Tag Manager fork inheritance failed: ${error instanceof Error ? error.message : String(error)}`,
         );
+      }
+    }),
+  );
+  disposers.push(
+    spindle.on('USER_LOGGED_OUT', (payload) => {
+      if (isRecord(payload) && typeof payload.userId === 'string') {
+        store.invalidateCache(payload.userId, 'all');
+      } else {
+        store.invalidateCache(undefined, 'all');
       }
     }),
   );

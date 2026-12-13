@@ -118,6 +118,7 @@ export type FrontendToBackendMessage =
   | {
       type: 'ltm:get_snapshot';
       requestId: string;
+      forceRefresh?: boolean;
     }
   | {
       type: 'ltm:create_tag';

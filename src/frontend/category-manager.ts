@@ -64,6 +64,9 @@ export function createCategoryManagerModalController(
   let latestSnapshot: TagManagerSnapshot | null = null;
   let draft: DraftState | null = null;
   let errorText: string | null = null;
+  let tagSearchQuery = '';
+  const perCategoryLimit = new Map<string, number>();
+  const CATEGORY_TAGS_PAGE_SIZE = 60;
 
   const render = () => {
     if (!activeModal) return;
@@ -164,18 +167,36 @@ export function createCategoryManagerModalController(
       fallbackColor: string,
     ): HTMLElement => {
       const list = el('div', { className: 'ltm-cat-list' });
+      const q = tagSearchQuery.trim().toLowerCase();
       const tagsInBucket = currentDraft.tags
-        .filter((t) => (categoryId === null ? t.categoryId === null : t.categoryId === categoryId))
+        .filter((t) => {
+          if (categoryId === null ? t.categoryId !== null : t.categoryId !== categoryId) {
+            return false;
+          }
+          if (!q) return true;
+          return (
+            t.name.toLowerCase().includes(q) ||
+            (t.description && t.description.toLowerCase().includes(q))
+          );
+        })
         .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 
       if (tagsInBucket.length === 0) {
         list.appendChild(
-          el('div', { className: 'ltm-item-subtitle' }, 'No tags in this category yet.'),
+          el(
+            'div',
+            { className: 'ltm-item-subtitle' },
+            q ? 'No matching tags in this category.' : 'No tags in this category yet.',
+          ),
         );
         return list;
       }
 
-      for (const tag of tagsInBucket) {
+      const bucketKey = categoryId ?? '__uncategorized__';
+      const limit = perCategoryLimit.get(bucketKey) ?? CATEGORY_TAGS_PAGE_SIZE;
+      const shownTags = tagsInBucket.slice(0, limit);
+
+      for (const tag of shownTags) {
         const effectiveHex =
           sanitizeOptionalHexColor(tag.color) ??
           sanitizeOptionalHexColor(fallbackColor) ??
@@ -276,6 +297,32 @@ export function createCategoryManagerModalController(
         );
       }
 
+      if (tagsInBucket.length > shownTags.length) {
+        list.appendChild(
+          el(
+            'div',
+            { className: 'ltm-load-more' },
+            el(
+              'span',
+              { className: 'ltm-item-subtitle' },
+              `Showing ${shownTags.length} of ${tagsInBucket.length} tags`,
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-sm',
+                onClick: () => {
+                  perCategoryLimit.set(bucketKey, limit + CATEGORY_TAGS_PAGE_SIZE);
+                  render();
+                },
+              },
+              'Show more',
+            ),
+          ),
+        );
+      }
+
       return list;
     };
 
@@ -338,155 +385,174 @@ export function createCategoryManagerModalController(
       );
     };
 
-    // Ordered Category Cards
+    // Ordered Category Cards + persistent tag filter bar
     const catsContainer = el('div', { className: 'ltm-cat-list' });
-    currentDraft.categories.forEach((cat, idx) => {
-      const catColorHex = sanitizeOptionalHexColor(cat.color) ?? DEFAULT_TAG_COLOR;
+    const renderCategoryCards = () => {
+      clearChildren(catsContainer);
+      currentDraft.categories.forEach((cat, idx) => {
+        const catColorHex = sanitizeOptionalHexColor(cat.color) ?? DEFAULT_TAG_COLOR;
 
-      const catNameInput = el('input', {
-        type: 'text',
-        className: 'ltm-input ltm-input-sm',
-        value: cat.name,
-        ariaLabel: `Category name ${cat.name}`,
-        style: { flex: '1', minWidth: '120px' },
-        onInput: () => {
-          cat.name = catNameInput.value;
-        },
-      });
-
-      const catColorPicker = el('input', {
-        type: 'color',
-        className: 'ltm-color-picker',
-        value: catColorHex,
-        ariaLabel: `Category color for ${cat.name}`,
-        onInput: () => {
-          cat.color = catColorPicker.value.toLowerCase();
-          render();
-        },
-      });
-
-      const moveCategory = (delta: -1 | 1) => {
-        const swapIdx = idx + delta;
-        if (swapIdx < 0 || swapIdx >= currentDraft.categories.length) return;
-        const other = currentDraft.categories[swapIdx]!;
-        currentDraft.categories[swapIdx] = cat;
-        currentDraft.categories[idx] = other;
-        currentDraft.categories.forEach((c, order) => {
-          c.order = order;
+        const catNameInput = el('input', {
+          type: 'text',
+          className: 'ltm-input ltm-input-sm',
+          value: cat.name,
+          ariaLabel: `Category name ${cat.name}`,
+          style: { flex: '1', minWidth: '120px' },
+          onInput: () => {
+            cat.name = catNameInput.value;
+          },
         });
-        render();
-      };
 
-      const card = el(
-        'section',
-        { className: 'ltm-cat-card' },
-        el(
-          'div',
-          { className: 'ltm-cat-head' },
-          catNameInput,
-          catColorPicker,
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'ltm-btn ltm-btn-sm',
-              onClick: () => {
-                cat.color = null;
-                render();
-              },
-            },
-            'Default',
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'ltm-btn ltm-btn-sm',
-              disabled: idx === 0,
-              onClick: () => moveCategory(-1),
-            },
-            '↑ Category',
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'ltm-btn ltm-btn-sm',
-              disabled: idx === currentDraft.categories.length - 1,
-              onClick: () => moveCategory(1),
-            },
-            '↓ Category',
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'ltm-btn ltm-btn-danger ltm-btn-sm',
-              onClick: () => {
-                currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== cat.id);
-                render();
-              },
-            },
-            'Delete all tags here',
-          ),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'ltm-btn ltm-btn-danger ltm-btn-sm',
-              onClick: () => {
-                currentDraft.categories = currentDraft.categories.filter((c) => c.id !== cat.id);
-                currentDraft.categories.forEach((c, order) => {
-                  c.order = order;
-                });
-                for (const t of currentDraft.tags) {
-                  if (t.categoryId === cat.id) t.categoryId = null;
-                }
-                render();
-              },
-            },
-            'Delete category',
-          ),
-        ),
-        buildAddTagRow(cat.id),
-        buildTagRows(cat.id, catColorHex),
-      );
+        const catColorPicker = el('input', {
+          type: 'color',
+          className: 'ltm-color-picker',
+          value: catColorHex,
+          ariaLabel: `Category color for ${cat.name}`,
+          onInput: () => {
+            cat.color = catColorPicker.value.toLowerCase();
+            render();
+          },
+        });
 
-      catsContainer.appendChild(card);
-    });
+        const moveCategory = (delta: -1 | 1) => {
+          const swapIdx = idx + delta;
+          if (swapIdx < 0 || swapIdx >= currentDraft.categories.length) return;
+          const other = currentDraft.categories[swapIdx]!;
+          currentDraft.categories[swapIdx] = cat;
+          currentDraft.categories[idx] = other;
+          currentDraft.categories.forEach((c, order) => {
+            c.order = order;
+          });
+          render();
+        };
 
-    // Uncategorized bucket (always shown if there are uncategorized tags or no categories exist)
-    const uncategorizedTags = currentDraft.tags.filter((t) => t.categoryId === null);
-    if (uncategorizedTags.length > 0 || currentDraft.categories.length === 0) {
-      catsContainer.appendChild(
-        el(
+        const card = el(
           'section',
           { className: 'ltm-cat-card' },
           el(
             'div',
-            { className: 'ltm-row-between' },
-            el('strong', null, 'Uncategorized'),
-            uncategorizedTags.length > 0
-              ? el(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'ltm-btn ltm-btn-danger ltm-btn-sm',
-                    onClick: () => {
-                      currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== null);
-                      render();
-                    },
-                  },
-                  'Delete all tags here',
-                )
-              : null,
+            { className: 'ltm-cat-head' },
+            catNameInput,
+            catColorPicker,
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-sm',
+                onClick: () => {
+                  cat.color = null;
+                  render();
+                },
+              },
+              'Default',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-sm',
+                disabled: idx === 0,
+                onClick: () => moveCategory(-1),
+              },
+              '↑ Category',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-sm',
+                disabled: idx === currentDraft.categories.length - 1,
+                onClick: () => moveCategory(1),
+              },
+              '↓ Category',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-danger ltm-btn-sm',
+                onClick: () => {
+                  currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== cat.id);
+                  render();
+                },
+              },
+              'Delete all tags here',
+            ),
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'ltm-btn ltm-btn-danger ltm-btn-sm',
+                onClick: () => {
+                  currentDraft.categories = currentDraft.categories.filter((c) => c.id !== cat.id);
+                  currentDraft.categories.forEach((c, order) => {
+                    c.order = order;
+                  });
+                  for (const t of currentDraft.tags) {
+                    if (t.categoryId === cat.id) t.categoryId = null;
+                  }
+                  render();
+                },
+              },
+              'Delete category',
+            ),
           ),
-          buildAddTagRow(null),
-          buildTagRows(null, DEFAULT_TAG_COLOR),
-        ),
-      );
+          buildAddTagRow(cat.id),
+          buildTagRows(cat.id, catColorHex),
+        );
+
+        catsContainer.appendChild(card);
+      });
+
+      const uncategorizedTags = currentDraft.tags.filter((t) => t.categoryId === null);
+      if (uncategorizedTags.length > 0 || currentDraft.categories.length === 0) {
+        catsContainer.appendChild(
+          el(
+            'section',
+            { className: 'ltm-cat-card' },
+            el(
+              'div',
+              { className: 'ltm-row-between' },
+              el('strong', null, 'Uncategorized'),
+              uncategorizedTags.length > 0
+                ? el(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'ltm-btn ltm-btn-danger ltm-btn-sm',
+                      onClick: () => {
+                        currentDraft.tags = currentDraft.tags.filter((t) => t.categoryId !== null);
+                        render();
+                      },
+                    },
+                    'Delete all tags here',
+                  )
+                : null,
+            ),
+            buildAddTagRow(null),
+            buildTagRows(null, DEFAULT_TAG_COLOR),
+          ),
+        );
+      }
+    };
+
+    if (currentDraft.tags.length > 10 || tagSearchQuery.length > 0) {
+      const searchTagsInput = el('input', {
+        type: 'search',
+        className: 'ltm-input ltm-input-sm',
+        value: tagSearchQuery,
+        placeholder: 'Filter tags in manager...',
+        ariaLabel: 'Filter tags in category manager',
+        onInput: () => {
+          tagSearchQuery = searchTagsInput.value;
+          perCategoryLimit.clear();
+          renderCategoryCards();
+        },
+      });
+      root.appendChild(searchTagsInput);
     }
 
+    renderCategoryCards();
     root.appendChild(catsContainer);
 
     // Footer bar: Delete all tags | Restore previous layout | Cancel | Save & apply
@@ -625,6 +691,8 @@ export function createCategoryManagerModalController(
       latestSnapshot = snapshot;
       draft = snapshot ? createDraftFromSnapshot(snapshot) : null;
       errorText = null;
+      tagSearchQuery = '';
+      perCategoryLimit.clear();
 
       if (activeModal) {
         activeModal.dismiss();

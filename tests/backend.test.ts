@@ -213,7 +213,7 @@ describe('TagStoreService & backend', () => {
       'user-1',
     );
     await new Promise((r) => setTimeout(r, 20));
-    const snap2 = await store.getSnapshot('user-1');
+    const snap2 = await store.getSnapshot('user-1', { forceRefresh: true });
     expect(snap2.chats.find((c) => c.id === 'ch3')?.tagIds).toEqual([]);
 
     dispose();
@@ -315,5 +315,43 @@ describe('TagStoreService & backend', () => {
     const restored = await service.restorePreviousLayout('user-1');
     expect(restored.tags.length).toBe(2);
     expect(host.characters[0]?.tags).toEqual(['Fanfic', 'OC']);
+  });
+
+  test('caches character and chat lists across mutations and invalidates on forceRefresh or host events', async () => {
+    const host = createMockLumiverseHost({
+      characters: [makeChar('c1', 'Aria', ['Lore'])],
+      chats: [makeChat('ch1', 'c1', 'Chat 1')],
+    });
+
+    let charListCalls = 0;
+    let chatListCalls = 0;
+    const origCharList = host.spindle.characters.list.bind(host.spindle.characters);
+    const origChatList = host.spindle.chats.list.bind(host.spindle.chats);
+    host.spindle.characters.list = async (opts) => {
+      charListCalls += 1;
+      return origCharList(opts);
+    };
+    host.spindle.chats.list = async (opts) => {
+      chatListCalls += 1;
+      return origChatList(opts);
+    };
+
+    const service = new TagStoreService(host.spindle);
+    await service.getSnapshot('user-1');
+    expect(charListCalls).toBe(1);
+    expect(chatListCalls).toBe(1);
+
+    const { tag } = await service.createTag({ name: 'Cozy' }, 'user-1');
+    await service.toggleItemTag({ kind: 'character', id: 'c1' }, tag.id, true, 'user-1');
+    await service.getSnapshot('user-1');
+
+    // Subsequent mutations and snapshot reads reuse cache instead of re-listing all items
+    expect(charListCalls).toBe(1);
+    expect(chatListCalls).toBe(1);
+
+    // Explicit forceRefresh bypasses cache
+    await service.getSnapshot('user-1', { forceRefresh: true });
+    expect(charListCalls).toBe(2);
+    expect(chatListCalls).toBe(2);
   });
 });

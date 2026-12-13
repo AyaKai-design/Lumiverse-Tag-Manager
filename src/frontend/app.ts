@@ -240,7 +240,12 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
   disposers.add(() => categoryModal.close());
 
   const panel = new TagManagerPanelView(drawerTab.root, ctx, {
-    onRefresh: () => runAction((requestId) => ({ type: 'ltm:get_snapshot', requestId })),
+    onRefresh: () =>
+      runAction((requestId) => ({
+        type: 'ltm:get_snapshot',
+        requestId,
+        forceRefresh: true,
+      })),
     onOpenCategoryManager: () => categoryModal.open(latestSnapshot),
     onCreateTag: (name, color, categoryId, description) =>
       runAction((requestId) => ({
@@ -358,7 +363,9 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
 
   disposers.add(
     drawerTab.onActivate(() => {
-      void runAction((requestId) => ({ type: 'ltm:get_snapshot', requestId }));
+      if (!latestSnapshot) {
+        void runAction((requestId) => ({ type: 'ltm:get_snapshot', requestId }));
+      }
     }),
   );
 
@@ -366,6 +373,19 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
     ctx.events.on('CHAT_SWITCHED', () => {
       inlineControls.refreshActiveContext();
       updateTabBadge();
+      const { chatId, characterId } = ctx.getActiveChat();
+      if (latestSnapshot) {
+        const missingChat = chatId && !latestSnapshot.chats.some((c) => c.id === chatId);
+        const missingChar =
+          characterId && !latestSnapshot.characters.some((c) => c.id === characterId);
+        if (missingChat || missingChar) {
+          void runAction((requestId) => ({
+            type: 'ltm:get_snapshot',
+            requestId,
+            forceRefresh: true,
+          }));
+        }
+      }
     }),
   );
 
