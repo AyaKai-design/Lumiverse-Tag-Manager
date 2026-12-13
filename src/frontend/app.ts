@@ -12,7 +12,7 @@ import { createQuickTagModalController } from './quick-tag-modal.js';
 import { TAG_MANAGER_CSS } from './styles.js';
 import { TagManagerPanelView } from './tag-manager-panel.js';
 
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 90_000;
 
 type PendingRequest = {
   resolve: (msg: BackendToFrontendMessage) => void;
@@ -42,6 +42,7 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
 
   let latestSnapshot: TagManagerSnapshot | null = null;
   let latestRevision = 0;
+  let inFlightSnapshotPromise: Promise<void> | null = null;
 
   disposers.add(() => {
     for (const req of pending.values()) {
@@ -100,13 +101,20 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
     });
   };
 
-  const applySnapshot = (snapshot: TagManagerSnapshot, force = false): void => {
+  const applySnapshot = (
+    snapshot: TagManagerSnapshot,
+    force = false,
+    clearStatus = false,
+  ): void => {
     if (disposers.isDisposed) return;
     if (!force && snapshot.revision < latestRevision) {
       return;
     }
     latestRevision = snapshot.revision;
     latestSnapshot = snapshot;
+    if (clearStatus) {
+      panel.setStatus(null, false);
+    }
     panel.setSnapshot(snapshot);
     quickModal.update(snapshot);
     categoryModal.updateSnapshot(snapshot);
@@ -142,13 +150,30 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
           applySnapshot(reply.snapshot, true);
         }
       } else if (reply.type === 'ltm:snapshot') {
-        applySnapshot(reply.snapshot, true);
+        applySnapshot(reply.snapshot, true, true);
       }
     } catch (error) {
       if (!disposers.isDisposed) {
         panel.setStatus(error instanceof Error ? error.message : String(error), true);
       }
     }
+  };
+
+  const fetchSnapshot = (forceRefresh = false): Promise<void> => {
+    if (!forceRefresh && inFlightSnapshotPromise) {
+      return inFlightSnapshotPromise;
+    }
+    const p = runAction((requestId) => ({
+      type: 'ltm:get_snapshot',
+      requestId,
+      forceRefresh,
+    })).finally(() => {
+      if (inFlightSnapshotPromise === p) {
+        inFlightSnapshotPromise = null;
+      }
+    });
+    inFlightSnapshotPromise = p;
+    return p;
   };
 
   const handleToggleItemTag = async (
@@ -240,12 +265,7 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
   disposers.add(() => categoryModal.close());
 
   const panel = new TagManagerPanelView(drawerTab.root, ctx, {
-    onRefresh: () =>
-      runAction((requestId) => ({
-        type: 'ltm:get_snapshot',
-        requestId,
-        forceRefresh: true,
-      })),
+    onRefresh: () => fetchSnapshot(true),
     onOpenCategoryManager: () => categoryModal.open(latestSnapshot),
     onCreateTag: (name, color, categoryId, description) =>
       runAction((requestId) => ({
@@ -346,7 +366,7 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
       }
 
       if (payload.type === 'ltm:snapshot') {
-        applySnapshot(payload.snapshot);
+        applySnapshot(payload.snapshot, false, true);
       } else if (payload.type === 'ltm:error') {
         panel.setStatus(payload.error, true);
       } else if (payload.type === 'ltm:ui_command') {
@@ -364,7 +384,7 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
   disposers.add(
     drawerTab.onActivate(() => {
       if (!latestSnapshot) {
-        void runAction((requestId) => ({ type: 'ltm:get_snapshot', requestId }));
+        void fetchSnapshot(false);
       }
     }),
   );
@@ -379,11 +399,7 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
         const missingChar =
           characterId && !latestSnapshot.characters.some((c) => c.id === characterId);
         if (missingChat || missingChar) {
-          void runAction((requestId) => ({
-            type: 'ltm:get_snapshot',
-            requestId,
-            forceRefresh: true,
-          }));
+          void fetchSnapshot(true);
         }
       }
     }),
@@ -426,7 +442,7 @@ export function initTagManagerFrontend(ctx: SpindleFrontendContext): SpindleFron
   }
 
   // Kick off initial state fetch
-  void runAction((requestId) => ({ type: 'ltm:get_snapshot', requestId }));
+  void fetchSnapshot(false);
 
   return teardown;
 }

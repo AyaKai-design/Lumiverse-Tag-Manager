@@ -30,8 +30,29 @@ import {
 
 const STORE_PATH = 'tag-manager-store.json';
 const PAGE_SIZE = 500;
+const PAGE_CONCURRENCY = 4;
 const UPDATE_CONCURRENCY = 8;
 const CACHE_TTL_MS = 60_000;
+const RPC_TIMEOUT_MS = 25_000;
+const SELF_EVENT_TAIL_MS = 2_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms.`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 interface StoredTagRecord {
   id: string;
@@ -80,7 +101,7 @@ function createEmptyStore(): PersistedTagStore {
 
 function cloneBackup(
   store: PersistedTagStore,
-  characters?: readonly CharacterDTO[],
+  characters?: readonly { id: string; tags?: readonly string[] }[],
 ): LayoutBackup {
   const chatTagsCopy: Record<string, string[]> = {};
   for (const [k, v] of Object.entries(store.chatTags)) {
@@ -106,20 +127,94 @@ function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+interface CachedCharacter {
+  id: string;
+  name: string;
+  tags: string[];
+  avatar_url: string | null;
+  updated_at: number;
+}
+
+interface CachedChat {
+  id: string;
+  character_id: string;
+  name: string;
+  updated_at: number;
+}
+
 interface UserHostCache {
-  characters: CharacterDTO[];
-  chats: ChatDTO[];
+  characters: CachedCharacter[];
+  chats: CachedChat[];
   charsLoaded: boolean;
   chatsLoaded: boolean;
   charsFetchedAt: number;
   chatsFetchedAt: number;
 }
 
+function toCachedCharacter(c: CharacterDTO): CachedCharacter {
+  const avatar =
+    c.avatar_url && !c.avatar_url.startsWith('data:') ? c.avatar_url : null;
+  return {
+    id: c.id,
+    name: c.name,
+    tags: [...(c.tags ?? [])],
+    avatar_url: avatar,
+    updated_at: c.updated_at,
+  };
+}
+
+function toCachedChat(c: ChatDTO): CachedChat {
+  return {
+    id: c.id,
+    character_id: c.character_id,
+    name: c.name,
+    updated_at: c.updated_at,
+  };
+}
+
 export class TagStoreService {
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly hostCache = new Map<string, UserHostCache>();
+  private readonly activeCharUpdates = new Map<string, number>();
+  private readonly suppressCharEventsUntil = new Map<string, number>();
 
   constructor(private readonly spindle: SpindleAPI) {}
+
+  isSelfCharacterEventSuppressed(userId?: string): boolean {
+    const keys = userId ? [userId, '__default__'] : Array.from(new Set([
+      ...this.activeCharUpdates.keys(),
+      ...this.suppressCharEventsUntil.keys(),
+    ]));
+    const now = Date.now();
+    for (const key of keys) {
+      if ((this.activeCharUpdates.get(key) ?? 0) > 0) return true;
+      if ((this.suppressCharEventsUntil.get(key) ?? 0) > now) return true;
+    }
+    return false;
+  }
+
+  private async updateCharacterTags(
+    charId: string,
+    tags: string[],
+    userId?: string,
+  ): Promise<CachedCharacter> {
+    const key = userId ?? '__default__';
+    this.activeCharUpdates.set(key, (this.activeCharUpdates.get(key) ?? 0) + 1);
+    try {
+      const updated = await withTimeout(
+        this.spindle.characters.update(charId, { tags }, userId),
+        RPC_TIMEOUT_MS,
+        'Character tag update',
+      );
+      const cached = toCachedCharacter(updated);
+      this.upsertCachedCharacter(cached, userId);
+      return cached;
+    } finally {
+      const nextCount = Math.max(0, (this.activeCharUpdates.get(key) ?? 1) - 1);
+      this.activeCharUpdates.set(key, nextCount);
+      this.suppressCharEventsUntil.set(key, Date.now() + SELF_EVENT_TAIL_MS);
+    }
+  }
 
   invalidateCache(userId?: string, kind: 'characters' | 'chats' | 'all' = 'all'): void {
     if (userId === undefined) {
@@ -162,7 +257,7 @@ export class TagStoreService {
     return entry;
   }
 
-  private upsertCachedCharacter(updated: CharacterDTO, userId?: string): void {
+  private upsertCachedCharacter(updated: CachedCharacter, userId?: string): void {
     const cache = this.getOrCreateCache(userId);
     if (!cache.charsLoaded) return;
     const idx = cache.characters.findIndex((c) => c.id === updated.id);
@@ -332,7 +427,39 @@ export class TagStoreService {
     };
   }
 
-  private async listAllCharacters(userId?: string, forceRefresh = false): Promise<CharacterDTO[]> {
+  private async fetchAllPaginated<TRaw, TCached>(
+    fetchPage: (offset: number) => Promise<{ data: TRaw[]; total: number }>,
+    mapRow: (row: TRaw) => TCached,
+    label: string,
+  ): Promise<TCached[]> {
+    const firstPage = await withTimeout(fetchPage(0), RPC_TIMEOUT_MS, label);
+    const out: TCached[] = firstPage.data.map(mapRow);
+    const step = firstPage.data.length;
+    if (step === 0 || out.length >= firstPage.total) {
+      return out;
+    }
+
+    const offsets: number[] = [];
+    for (let offset = step; offset < firstPage.total; offset += step) {
+      offsets.push(offset);
+    }
+
+    for (let start = 0; start < offsets.length; start += PAGE_CONCURRENCY) {
+      const batch = offsets.slice(start, start + PAGE_CONCURRENCY);
+      const pages = await Promise.all(
+        batch.map((offset) => withTimeout(fetchPage(offset), RPC_TIMEOUT_MS, label)),
+      );
+      for (const page of pages) {
+        for (const row of page.data) {
+          out.push(mapRow(row));
+        }
+      }
+    }
+
+    return out;
+  }
+
+  private async listAllCharacters(userId?: string, forceRefresh = false): Promise<CachedCharacter[]> {
     if (!this.spindle.permissions.has('characters')) {
       const cache = this.getOrCreateCache(userId);
       cache.characters = [];
@@ -346,20 +473,11 @@ export class TagStoreService {
       return cache.characters;
     }
 
-    const results: CharacterDTO[] = [];
-    let offset = 0;
-
-    while (true) {
-      const page = await this.spindle.characters.list({
-        limit: PAGE_SIZE,
-        offset,
-        userId,
-      });
-      if (!page.data.length) break;
-      results.push(...page.data);
-      offset += page.data.length;
-      if (offset >= page.total) break;
-    }
+    const results = await this.fetchAllPaginated(
+      (offset) => this.spindle.characters.list({ limit: PAGE_SIZE, offset, userId }),
+      toCachedCharacter,
+      'List characters',
+    );
 
     cache.characters = results;
     cache.charsLoaded = true;
@@ -367,7 +485,7 @@ export class TagStoreService {
     return results;
   }
 
-  private async listAllChats(userId?: string, forceRefresh = false): Promise<ChatDTO[]> {
+  private async listAllChats(userId?: string, forceRefresh = false): Promise<CachedChat[]> {
     if (!this.spindle.permissions.has('chats')) {
       const cache = this.getOrCreateCache(userId);
       cache.chats = [];
@@ -381,20 +499,11 @@ export class TagStoreService {
       return cache.chats;
     }
 
-    const results: ChatDTO[] = [];
-    let offset = 0;
-
-    while (true) {
-      const page = await this.spindle.chats.list({
-        limit: PAGE_SIZE,
-        offset,
-        userId,
-      });
-      if (!page.data.length) break;
-      results.push(...page.data);
-      offset += page.data.length;
-      if (offset >= page.total) break;
-    }
+    const results = await this.fetchAllPaginated(
+      (offset) => this.spindle.chats.list({ limit: PAGE_SIZE, offset, userId }),
+      toCachedChat,
+      'List chats',
+    );
 
     cache.chats = results;
     cache.chatsLoaded = true;
@@ -432,7 +541,7 @@ export class TagStoreService {
 
   private async syncNativeCharacterTags(
     store: PersistedTagStore,
-    characters: readonly CharacterDTO[],
+    characters: readonly CachedCharacter[],
   ): Promise<boolean> {
     const byNorm = new Map<string, StoredTagRecord>();
     for (const tag of store.tags) {
@@ -474,17 +583,17 @@ export class TagStoreService {
 
   private async syncAllCharactersTagOrder(
     store: PersistedTagStore,
-    characters: readonly CharacterDTO[],
+    characters: readonly CachedCharacter[],
     userId?: string,
     renameMap?: ReadonlyMap<string, string>,
     removedNormNames?: ReadonlySet<string>,
-  ): Promise<CharacterDTO[]> {
+  ): Promise<CachedCharacter[]> {
     if (!this.spindle.permissions.has('characters')) {
       return [...characters];
     }
 
     const { sortedCategories, tagByNorm } = this.resolveDefinitions(store);
-    const updatedChars: CharacterDTO[] = [...characters];
+    const updatedChars: CachedCharacter[] = [...characters];
     const pendingUpdates: Array<{ index: number; charId: string; sortedNames: string[] }> = [];
 
     for (let i = 0; i < characters.length; i += 1) {
@@ -512,13 +621,11 @@ export class TagStoreService {
       const chunk = pendingUpdates.slice(start, start + UPDATE_CONCURRENCY);
       await Promise.all(
         chunk.map(async (item) => {
-          const updated = await this.spindle.characters.update(
+          updatedChars[item.index] = await this.updateCharacterTags(
             item.charId,
-            { tags: item.sortedNames },
+            item.sortedNames,
             userId,
           );
-          updatedChars[item.index] = updated;
-          this.upsertCachedCharacter(updated, userId);
         }),
       );
     }
@@ -528,8 +635,8 @@ export class TagStoreService {
 
   private buildSnapshot(
     store: PersistedTagStore,
-    rawCharacters: readonly CharacterDTO[],
-    rawChats: readonly ChatDTO[],
+    rawCharacters: readonly CachedCharacter[],
+    rawChats: readonly CachedChat[],
     permissions: TagPermissionsState,
   ): TagManagerSnapshot {
     const { sortedCategories, sortedTags, tagsById, tagByNorm } =
@@ -606,7 +713,12 @@ export class TagStoreService {
     const permissions = this.getPermissionsState();
     const [rawCharacters, rawChats] = await Promise.all([
       this.listAllCharacters(userId, forceRefresh),
-      this.listAllChats(userId, forceRefresh),
+      this.listAllChats(userId, forceRefresh).catch((err) => {
+        this.spindle.log.warn(
+          `Tag Manager chat list fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return this.getOrCreateCache(userId).chats;
+      }),
     ]);
 
     const discovered = await this.syncNativeCharacterTags(store, rawCharacters);
@@ -802,10 +914,7 @@ export class TagStoreService {
         for (let start = 0; start < dirtyChars.length; start += UPDATE_CONCURRENCY) {
           const chunk = dirtyChars.slice(start, start + UPDATE_CONCURRENCY);
           await Promise.all(
-            chunk.map(async (char) => {
-              const updated = await this.spindle.characters.update(char.id, { tags: [] }, userId);
-              this.upsertCachedCharacter(updated, userId);
-            }),
+            chunk.map((char) => this.updateCharacterTags(char.id, [], userId)),
           );
         }
       }
@@ -1005,14 +1114,7 @@ export class TagStoreService {
         for (let start = 0; start < updates.length; start += UPDATE_CONCURRENCY) {
           const chunk = updates.slice(start, start + UPDATE_CONCURRENCY);
           await Promise.all(
-            chunk.map(async (item) => {
-              const updated = await this.spindle.characters.update(
-                item.charId,
-                { tags: item.sortedNames },
-                userId,
-              );
-              this.upsertCachedCharacter(updated, userId);
-            }),
+            chunk.map((item) => this.updateCharacterTags(item.charId, item.sortedNames, userId)),
           );
         }
       }
@@ -1058,8 +1160,7 @@ export class TagStoreService {
           .map((id) => tagsById.get(id)?.name)
           .filter((name): name is string => Boolean(name));
         const tagNames = sortTagNamesByCategory(rawNames, tagByNorm, sortedCategories);
-        const updated = await this.spindle.characters.update(char.id, { tags: tagNames }, userId);
-        this.upsertCachedCharacter(updated, userId);
+        await this.updateCharacterTags(char.id, tagNames, userId);
       }
 
       return this.loadContextAndBuildSnapshot(store, userId);
@@ -1109,8 +1210,7 @@ export class TagStoreService {
           ? [...current, tag.name]
           : current.filter((t) => normalizeTagName(t) !== targetNorm);
         const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
-        const updated = await this.spindle.characters.update(char.id, { tags: sortedNext }, userId);
-        this.upsertCachedCharacter(updated, userId);
+        await this.updateCharacterTags(char.id, sortedNext, userId);
       }
 
       return this.loadContextAndBuildSnapshot(store, userId);
@@ -1197,12 +1297,7 @@ export class TagStoreService {
                 rawNext = [...actionTagNames];
               }
               const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
-              const updated = await this.spindle.characters.update(
-                char.id,
-                { tags: sortedNext },
-                userId,
-              );
-              this.upsertCachedCharacter(updated, userId);
+              await this.updateCharacterTags(char.id, sortedNext, userId);
             }),
           );
         }

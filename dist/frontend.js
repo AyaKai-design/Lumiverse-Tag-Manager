@@ -2892,7 +2892,7 @@ class TagManagerPanelView {
 }
 
 // src/frontend/app.ts
-var REQUEST_TIMEOUT_MS = 15000;
+var REQUEST_TIMEOUT_MS = 90000;
 function isBackendMessage(payload) {
   return typeof payload === "object" && payload !== null && "type" in payload && typeof payload.type === "string" && payload.type.startsWith("ltm:");
 }
@@ -2905,6 +2905,7 @@ function initTagManagerFrontend(ctx) {
   const pending = new Map;
   let latestSnapshot = null;
   let latestRevision = 0;
+  let inFlightSnapshotPromise = null;
   disposers.add(() => {
     for (const req of pending.values()) {
       clearTimeout(req.timer);
@@ -2955,7 +2956,7 @@ function initTagManagerFrontend(ctx) {
       }
     });
   };
-  const applySnapshot = (snapshot, force = false) => {
+  const applySnapshot = (snapshot, force = false, clearStatus = false) => {
     if (disposers.isDisposed)
       return;
     if (!force && snapshot.revision < latestRevision) {
@@ -2963,6 +2964,9 @@ function initTagManagerFrontend(ctx) {
     }
     latestRevision = snapshot.revision;
     latestSnapshot = snapshot;
+    if (clearStatus) {
+      panel.setStatus(null, false);
+    }
     panel.setSnapshot(snapshot);
     quickModal.update(snapshot);
     categoryModal.updateSnapshot(snapshot);
@@ -2996,13 +3000,29 @@ function initTagManagerFrontend(ctx) {
           applySnapshot(reply.snapshot, true);
         }
       } else if (reply.type === "ltm:snapshot") {
-        applySnapshot(reply.snapshot, true);
+        applySnapshot(reply.snapshot, true, true);
       }
     } catch (error) {
       if (!disposers.isDisposed) {
         panel.setStatus(error instanceof Error ? error.message : String(error), true);
       }
     }
+  };
+  const fetchSnapshot = (forceRefresh = false) => {
+    if (!forceRefresh && inFlightSnapshotPromise) {
+      return inFlightSnapshotPromise;
+    }
+    const p = runAction((requestId) => ({
+      type: "ltm:get_snapshot",
+      requestId,
+      forceRefresh
+    })).finally(() => {
+      if (inFlightSnapshotPromise === p) {
+        inFlightSnapshotPromise = null;
+      }
+    });
+    inFlightSnapshotPromise = p;
+    return p;
   };
   const handleToggleItemTag = async (target, tagId, assigned) => {
     await runAction((requestId) => ({
@@ -3075,11 +3095,7 @@ function initTagManagerFrontend(ctx) {
   });
   disposers.add(() => categoryModal.close());
   const panel = new TagManagerPanelView(drawerTab.root, ctx, {
-    onRefresh: () => runAction((requestId) => ({
-      type: "ltm:get_snapshot",
-      requestId,
-      forceRefresh: true
-    })),
+    onRefresh: () => fetchSnapshot(true),
     onOpenCategoryManager: () => categoryModal.open(latestSnapshot),
     onCreateTag: (name, color, categoryId, description) => runAction((requestId) => ({
       type: "ltm:create_tag",
@@ -3166,7 +3182,7 @@ function initTagManagerFrontend(ctx) {
       }
     }
     if (payload.type === "ltm:snapshot") {
-      applySnapshot(payload.snapshot);
+      applySnapshot(payload.snapshot, false, true);
     } else if (payload.type === "ltm:error") {
       panel.setStatus(payload.error, true);
     } else if (payload.type === "ltm:ui_command") {
@@ -3181,7 +3197,7 @@ function initTagManagerFrontend(ctx) {
   }));
   disposers.add(drawerTab.onActivate(() => {
     if (!latestSnapshot) {
-      runAction((requestId) => ({ type: "ltm:get_snapshot", requestId }));
+      fetchSnapshot(false);
     }
   }));
   disposers.add(ctx.events.on("CHAT_SWITCHED", () => {
@@ -3192,11 +3208,7 @@ function initTagManagerFrontend(ctx) {
       const missingChat = chatId && !latestSnapshot.chats.some((c) => c.id === chatId);
       const missingChar = characterId && !latestSnapshot.characters.some((c) => c.id === characterId);
       if (missingChat || missingChar) {
-        runAction((requestId) => ({
-          type: "ltm:get_snapshot",
-          requestId,
-          forceRefresh: true
-        }));
+        fetchSnapshot(true);
       }
     }
   }));
@@ -3225,7 +3237,7 @@ function initTagManagerFrontend(ctx) {
   if (typeof ctx.onTeardown === "function") {
     ctx.onTeardown(teardown);
   }
-  runAction((requestId) => ({ type: "ltm:get_snapshot", requestId }));
+  fetchSnapshot(false);
   return teardown;
 }
 

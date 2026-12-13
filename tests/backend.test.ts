@@ -354,4 +354,89 @@ describe('TagStoreService & backend', () => {
     expect(charListCalls).toBe(2);
     expect(chatListCalls).toBe(2);
   });
+
+  test('suppresses self-triggered CHARACTER_EDITED storms and sends one reply per action', async () => {
+    const chars = Array.from({ length: 12 }, (_, i) =>
+      makeChar(`c-${i}`, `Char ${i}`, ['Alpha', 'Beta']),
+    );
+    const host = createMockLumiverseHost({
+      characters: chars,
+      chats: [],
+    });
+
+    let charListCalls = 0;
+    const origCharList = host.spindle.characters.list.bind(host.spindle.characters);
+    host.spindle.characters.list = async (opts) => {
+      charListCalls += 1;
+      return origCharList(opts);
+    };
+
+    // Simulate a real Lumiverse host emitting CHARACTER_EDITED on every characters.update
+    const origCharUpdate = host.spindle.characters.update.bind(host.spindle.characters);
+    host.spindle.characters.update = async (id, input, userId) => {
+      const updated = await origCharUpdate(id, input, userId);
+      host.emitBackendEvent('CHARACTER_EDITED', { id }, userId);
+      return updated;
+    };
+
+    let frontendMessagesSent = 0;
+    const origSend = host.spindle.sendToFrontend.bind(host.spindle);
+    host.spindle.sendToFrontend = (payload, userId, opts) => {
+      frontendMessagesSent += 1;
+      origSend(payload, userId, opts);
+    };
+
+    const disposeBackend = initTagManagerBackend(host.spindle);
+
+    // Initial get_snapshot
+    host.ctx.sendToBackend({ type: 'ltm:get_snapshot', requestId: 'req-1' });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(charListCalls).toBe(1);
+    expect(frontendMessagesSent).toBe(1);
+
+    // Trigger bulk_update_tags across all 12 characters (which fires 12 CHARACTER_EDITED events)
+    const createPromise = new Promise<any>((resolve) => {
+      const unsub = host.ctx.onBackendMessage((msg: any) => {
+        if (msg.requestId === 'req-2') {
+          unsub();
+          resolve(msg);
+        }
+      });
+    });
+    host.ctx.sendToBackend({
+      type: 'ltm:create_tag',
+      requestId: 'req-2',
+      name: 'Gamma',
+    });
+    const createdMsg = await createPromise;
+    const gammaId = createdMsg.snapshot.tags.find((t: any) => t.name === 'Gamma').id;
+
+    // Wait a moment to confirm no duplicate snapshot was broadcast for create_tag
+    await new Promise((r) => setTimeout(r, 20));
+    expect(frontendMessagesSent).toBe(2);
+
+    const bulkPromise = new Promise<any>((resolve) => {
+      const unsub = host.ctx.onBackendMessage((msg: any) => {
+        if (msg.requestId === 'req-3') {
+          unsub();
+          resolve(msg);
+        }
+      });
+    });
+    host.ctx.sendToBackend({
+      type: 'ltm:bulk_update_tags',
+      requestId: 'req-3',
+      targets: chars.map((c) => ({ kind: 'character', id: c.id })),
+      tagIds: [gammaId],
+      action: 'add',
+    });
+    await bulkPromise;
+
+    // Wait past the 500ms debounce window — still only 1 initial charListCalls and 1 reply!
+    await new Promise((r) => setTimeout(r, 600));
+    expect(charListCalls).toBe(1);
+    expect(frontendMessagesSent).toBe(3);
+
+    disposeBackend();
+  });
 });

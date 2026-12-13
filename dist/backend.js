@@ -156,8 +156,25 @@ function computeCleanupReport(tags, usageByTagId, storedChatIds, liveChatIds, ch
 // src/backend/tag-store.ts
 var STORE_PATH = "tag-manager-store.json";
 var PAGE_SIZE = 500;
+var PAGE_CONCURRENCY = 4;
 var UPDATE_CONCURRENCY = 8;
 var CACHE_TTL_MS = 60000;
+var RPC_TIMEOUT_MS = 25000;
+var SELF_EVENT_TAIL_MS = 2000;
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms.`));
+    }, ms);
+    promise.then((val) => {
+      clearTimeout(timer);
+      resolve(val);
+    }, (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
 var DEFAULT_SETTINGS = {
   inheritTagsOnFork: true,
   dividerSymbol: DEFAULT_DIVIDER_SYMBOL
@@ -196,13 +213,61 @@ function arraysEqual(a, b) {
   }
   return true;
 }
+function toCachedCharacter(c) {
+  const avatar = c.avatar_url && !c.avatar_url.startsWith("data:") ? c.avatar_url : null;
+  return {
+    id: c.id,
+    name: c.name,
+    tags: [...c.tags ?? []],
+    avatar_url: avatar,
+    updated_at: c.updated_at
+  };
+}
+function toCachedChat(c) {
+  return {
+    id: c.id,
+    character_id: c.character_id,
+    name: c.name,
+    updated_at: c.updated_at
+  };
+}
 
 class TagStoreService {
   spindle;
   queues = new Map;
   hostCache = new Map;
+  activeCharUpdates = new Map;
+  suppressCharEventsUntil = new Map;
   constructor(spindle2) {
     this.spindle = spindle2;
+  }
+  isSelfCharacterEventSuppressed(userId) {
+    const keys = userId ? [userId, "__default__"] : Array.from(new Set([
+      ...this.activeCharUpdates.keys(),
+      ...this.suppressCharEventsUntil.keys()
+    ]));
+    const now = Date.now();
+    for (const key of keys) {
+      if ((this.activeCharUpdates.get(key) ?? 0) > 0)
+        return true;
+      if ((this.suppressCharEventsUntil.get(key) ?? 0) > now)
+        return true;
+    }
+    return false;
+  }
+  async updateCharacterTags(charId, tags, userId) {
+    const key = userId ?? "__default__";
+    this.activeCharUpdates.set(key, (this.activeCharUpdates.get(key) ?? 0) + 1);
+    try {
+      const updated = await withTimeout(this.spindle.characters.update(charId, { tags }, userId), RPC_TIMEOUT_MS, "Character tag update");
+      const cached = toCachedCharacter(updated);
+      this.upsertCachedCharacter(cached, userId);
+      return cached;
+    } finally {
+      const nextCount = Math.max(0, (this.activeCharUpdates.get(key) ?? 1) - 1);
+      this.activeCharUpdates.set(key, nextCount);
+      this.suppressCharEventsUntil.set(key, Date.now() + SELF_EVENT_TAIL_MS);
+    }
   }
   invalidateCache(userId, kind = "all") {
     if (userId === undefined) {
@@ -375,6 +440,28 @@ class TagStoreService {
       chats: this.spindle.permissions.has("chats")
     };
   }
+  async fetchAllPaginated(fetchPage, mapRow, label) {
+    const firstPage = await withTimeout(fetchPage(0), RPC_TIMEOUT_MS, label);
+    const out = firstPage.data.map(mapRow);
+    const step = firstPage.data.length;
+    if (step === 0 || out.length >= firstPage.total) {
+      return out;
+    }
+    const offsets = [];
+    for (let offset = step;offset < firstPage.total; offset += step) {
+      offsets.push(offset);
+    }
+    for (let start = 0;start < offsets.length; start += PAGE_CONCURRENCY) {
+      const batch = offsets.slice(start, start + PAGE_CONCURRENCY);
+      const pages = await Promise.all(batch.map((offset) => withTimeout(fetchPage(offset), RPC_TIMEOUT_MS, label)));
+      for (const page of pages) {
+        for (const row of page.data) {
+          out.push(mapRow(row));
+        }
+      }
+    }
+    return out;
+  }
   async listAllCharacters(userId, forceRefresh = false) {
     if (!this.spindle.permissions.has("characters")) {
       const cache2 = this.getOrCreateCache(userId);
@@ -387,21 +474,7 @@ class TagStoreService {
     if (!forceRefresh && isFresh) {
       return cache.characters;
     }
-    const results = [];
-    let offset = 0;
-    while (true) {
-      const page = await this.spindle.characters.list({
-        limit: PAGE_SIZE,
-        offset,
-        userId
-      });
-      if (!page.data.length)
-        break;
-      results.push(...page.data);
-      offset += page.data.length;
-      if (offset >= page.total)
-        break;
-    }
+    const results = await this.fetchAllPaginated((offset) => this.spindle.characters.list({ limit: PAGE_SIZE, offset, userId }), toCachedCharacter, "List characters");
     cache.characters = results;
     cache.charsLoaded = true;
     cache.charsFetchedAt = Date.now();
@@ -419,21 +492,7 @@ class TagStoreService {
     if (!forceRefresh && isFresh) {
       return cache.chats;
     }
-    const results = [];
-    let offset = 0;
-    while (true) {
-      const page = await this.spindle.chats.list({
-        limit: PAGE_SIZE,
-        offset,
-        userId
-      });
-      if (!page.data.length)
-        break;
-      results.push(...page.data);
-      offset += page.data.length;
-      if (offset >= page.total)
-        break;
-    }
+    const results = await this.fetchAllPaginated((offset) => this.spindle.chats.list({ limit: PAGE_SIZE, offset, userId }), toCachedChat, "List chats");
     cache.chats = results;
     cache.chatsLoaded = true;
     cache.chatsFetchedAt = Date.now();
@@ -523,9 +582,7 @@ class TagStoreService {
     for (let start = 0;start < pendingUpdates.length; start += UPDATE_CONCURRENCY) {
       const chunk = pendingUpdates.slice(start, start + UPDATE_CONCURRENCY);
       await Promise.all(chunk.map(async (item) => {
-        const updated = await this.spindle.characters.update(item.charId, { tags: item.sortedNames }, userId);
-        updatedChars[item.index] = updated;
-        this.upsertCachedCharacter(updated, userId);
+        updatedChars[item.index] = await this.updateCharacterTags(item.charId, item.sortedNames, userId);
       }));
     }
     return updatedChars;
@@ -585,7 +642,10 @@ class TagStoreService {
     const permissions = this.getPermissionsState();
     const [rawCharacters, rawChats] = await Promise.all([
       this.listAllCharacters(userId, forceRefresh),
-      this.listAllChats(userId, forceRefresh)
+      this.listAllChats(userId, forceRefresh).catch((err) => {
+        this.spindle.log.warn(`Tag Manager chat list fetch failed: ${err instanceof Error ? err.message : String(err)}`);
+        return this.getOrCreateCache(userId).chats;
+      })
     ]);
     const discovered = await this.syncNativeCharacterTags(store, rawCharacters);
     if (discovered) {
@@ -722,10 +782,7 @@ class TagStoreService {
         const dirtyChars = characters.filter((c) => (c.tags ?? []).length > 0);
         for (let start = 0;start < dirtyChars.length; start += UPDATE_CONCURRENCY) {
           const chunk = dirtyChars.slice(start, start + UPDATE_CONCURRENCY);
-          await Promise.all(chunk.map(async (char) => {
-            const updated = await this.spindle.characters.update(char.id, { tags: [] }, userId);
-            this.upsertCachedCharacter(updated, userId);
-          }));
+          await Promise.all(chunk.map((char) => this.updateCharacterTags(char.id, [], userId)));
         }
       }
       await this.writeStore(store, userId);
@@ -881,10 +938,7 @@ class TagStoreService {
         }
         for (let start = 0;start < updates.length; start += UPDATE_CONCURRENCY) {
           const chunk = updates.slice(start, start + UPDATE_CONCURRENCY);
-          await Promise.all(chunk.map(async (item) => {
-            const updated = await this.spindle.characters.update(item.charId, { tags: item.sortedNames }, userId);
-            this.upsertCachedCharacter(updated, userId);
-          }));
+          await Promise.all(chunk.map((item) => this.updateCharacterTags(item.charId, item.sortedNames, userId)));
         }
       }
       await this.writeStore(store, userId);
@@ -916,8 +970,7 @@ class TagStoreService {
         }
         const rawNames = validIds.map((id) => tagsById.get(id)?.name).filter((name) => Boolean(name));
         const tagNames = sortTagNamesByCategory(rawNames, tagByNorm, sortedCategories);
-        const updated = await this.spindle.characters.update(char.id, { tags: tagNames }, userId);
-        this.upsertCachedCharacter(updated, userId);
+        await this.updateCharacterTags(char.id, tagNames, userId);
       }
       return this.loadContextAndBuildSnapshot(store, userId);
     });
@@ -955,8 +1008,7 @@ class TagStoreService {
         const current = char.tags ?? [];
         const rawNext = assigned ? [...current, tag.name] : current.filter((t) => normalizeTagName(t) !== targetNorm);
         const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
-        const updated = await this.spindle.characters.update(char.id, { tags: sortedNext }, userId);
-        this.upsertCachedCharacter(updated, userId);
+        await this.updateCharacterTags(char.id, sortedNext, userId);
       }
       return this.loadContextAndBuildSnapshot(store, userId);
     });
@@ -1026,8 +1078,7 @@ class TagStoreService {
               rawNext = [...actionTagNames];
             }
             const sortedNext = sortTagNamesByCategory(rawNext, tagByNorm, sortedCategories);
-            const updated = await this.spindle.characters.update(char.id, { tags: sortedNext }, userId);
-            this.upsertCachedCharacter(updated, userId);
+            await this.updateCharacterTags(char.id, sortedNext, userId);
           }));
         }
       }
@@ -1201,6 +1252,7 @@ function isFrontendMessage(payload) {
 function initTagManagerBackend(spindle2) {
   const store = new TagStoreService(spindle2);
   const disposers = [];
+  const refreshTimers = new Map;
   const sendReply = (msg, userId, frontendSessionId) => {
     const canRouteSession = (spindle2.host?.capabilities?.["frontend-session-routing-v1"] ?? 0) >= 1;
     if (frontendSessionId && canRouteSession) {
@@ -1209,6 +1261,15 @@ function initTagManagerBackend(spindle2) {
       spindle2.sendToFrontend(msg, userId);
     }
   };
+  const replyAction = (requestId, snapshot, message, userId, frontendSessionId) => {
+    sendReply({
+      type: "ltm:action_result",
+      requestId,
+      ok: true,
+      message,
+      snapshot
+    }, userId, frontendSessionId);
+  };
   const pushSnapshot = async (userId) => {
     try {
       const snapshot = await store.getSnapshot(userId);
@@ -1216,6 +1277,19 @@ function initTagManagerBackend(spindle2) {
     } catch (error) {
       spindle2.log.warn(`Tag Manager snapshot refresh failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+  };
+  const scheduleRefresh = (userId, kind) => {
+    store.invalidateCache(userId, kind);
+    const key = userId ?? "__default__";
+    const existing = refreshTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      refreshTimers.delete(key);
+      pushSnapshot(userId);
+    }, 500);
+    refreshTimers.set(key, timer);
   };
   disposers.push(spindle2.onFrontendMessage(async (payload, userId, frontendSessionId) => {
     if (!isFrontendMessage(payload))
@@ -1237,120 +1311,52 @@ function initTagManagerBackend(spindle2) {
             categoryId: payload.categoryId,
             description: payload.description
           }, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: result.created ? `Created tag "${result.tag.name}".` : `Tag "${result.tag.name}" already exists.`,
-            snapshot: result.snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot: result.snapshot }, userId);
+          replyAction(requestId, result.snapshot, result.created ? `Created tag "${result.tag.name}".` : `Tag "${result.tag.name}" already exists.`, userId, frontendSessionId);
           break;
         }
         case "ltm:update_tag": {
           const snapshot = await store.updateTag(payload.tagId, payload.patch, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: "Tag updated.",
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, "Tag updated.", userId, frontendSessionId);
           break;
         }
         case "ltm:delete_tag": {
           const snapshot = await store.deleteTag(payload.tagId, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: "Tag deleted.",
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, "Tag deleted.", userId, frontendSessionId);
           break;
         }
         case "ltm:delete_all_tags": {
           const snapshot = await store.deleteAllTags(userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: "All tags deleted.",
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, "All tags deleted.", userId, frontendSessionId);
           break;
         }
         case "ltm:apply_layout": {
           const snapshot = await store.applyLayout(payload.layout, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: "Categories and tag order saved.",
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, "Categories and tag order saved.", userId, frontendSessionId);
           break;
         }
         case "ltm:restore_previous_layout": {
           const snapshot = await store.restorePreviousLayout(userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: "Previous layout restored.",
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, "Previous layout restored.", userId, frontendSessionId);
           break;
         }
         case "ltm:set_item_tags": {
           const snapshot = await store.setItemTags(payload.target, payload.tagIds, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
           break;
         }
         case "ltm:toggle_item_tag": {
           const snapshot = await store.toggleItemTag(payload.target, payload.tagId, payload.assigned, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
           break;
         }
         case "ltm:bulk_update_tags": {
           const snapshot = await store.bulkUpdateTags(payload.targets, payload.tagIds, payload.action, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: `Updated ${payload.targets.length} item(s).`,
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, `Updated ${payload.targets.length} item(s).`, userId, frontendSessionId);
           break;
         }
         case "ltm:merge_tags": {
           const snapshot = await store.mergeTags(payload.sourceTagIds, payload.targetTagId, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: `Merged ${payload.sourceTagIds.length} tag(s).`,
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, `Merged ${payload.sourceTagIds.length} tag(s).`, userId, frontendSessionId);
           break;
         }
         case "ltm:cleanup_tags": {
@@ -1362,25 +1368,12 @@ function initTagManagerBackend(spindle2) {
             parts.push(`${res.mergedDuplicates} duplicate(s) merged`);
           if (res.prunedChats > 0)
             parts.push(`${res.prunedChats} orphaned chat(s) pruned`);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            message: parts.length > 0 ? `Cleanup: ${parts.join(", ")}.` : "Nothing to clean up.",
-            snapshot: res.snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot: res.snapshot }, userId);
+          replyAction(requestId, res.snapshot, parts.length > 0 ? `Cleanup: ${parts.join(", ")}.` : "Nothing to clean up.", userId, frontendSessionId);
           break;
         }
         case "ltm:update_settings": {
           const snapshot = await store.updateSettings(payload.settings, userId);
-          sendReply({
-            type: "ltm:action_result",
-            requestId,
-            ok: true,
-            snapshot
-          }, userId, frontendSessionId);
-          sendReply({ type: "ltm:snapshot", snapshot }, userId);
+          replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
           break;
         }
         case "ltm:open_quick_tag": {
@@ -1404,26 +1397,24 @@ function initTagManagerBackend(spindle2) {
     }
   }));
   disposers.push(spindle2.permissions.onChanged(() => {
-    store.invalidateCache(undefined, "all");
-    pushSnapshot();
+    scheduleRefresh(undefined, "all");
   }));
   disposers.push(spindle2.on("CHARACTER_EDITED", (_payload, userId) => {
-    store.invalidateCache(userId, "characters");
-    pushSnapshot(userId);
+    if (store.isSelfCharacterEventSuppressed(userId)) {
+      return;
+    }
+    scheduleRefresh(userId, "characters");
   }));
   disposers.push(spindle2.on("CHARACTER_DELETED", (_payload, userId) => {
-    store.invalidateCache(userId, "characters");
-    pushSnapshot(userId);
+    scheduleRefresh(userId, "characters");
   }));
   disposers.push(spindle2.on("CHARACTER_DUPLICATED", (_payload, userId) => {
-    store.invalidateCache(userId, "characters");
-    pushSnapshot(userId);
+    scheduleRefresh(userId, "characters");
   }));
   disposers.push(spindle2.on("CHAT_CHANGED", (payload, userId) => {
     const changed = isRecord(payload) && Array.isArray(payload.changedFields) ? payload.changedFields : null;
     if (!changed || changed.includes("name")) {
-      store.invalidateCache(userId, "chats");
-      pushSnapshot(userId);
+      scheduleRefresh(userId, "chats");
     }
   }));
   disposers.push(spindle2.on("CHAT_FORKED", async (payload, userId) => {
@@ -1491,6 +1482,10 @@ function initTagManagerBackend(spindle2) {
   }
   spindle2.log.info("Tag Manager backend initialized.");
   return () => {
+    for (const timer of refreshTimers.values()) {
+      clearTimeout(timer);
+    }
+    refreshTimers.clear();
     for (const dispose of disposers) {
       try {
         dispose();

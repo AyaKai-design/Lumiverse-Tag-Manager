@@ -16,6 +16,7 @@ function isFrontendMessage(payload: unknown): payload is FrontendToBackendMessag
 export function initTagManagerBackend(spindle: SpindleAPI): () => void {
   const store = new TagStoreService(spindle);
   const disposers: Array<() => void> = [];
+  const refreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const sendReply = (
     msg: BackendToFrontendMessage,
@@ -30,6 +31,26 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
     }
   };
 
+  const replyAction = (
+    requestId: string,
+    snapshot: import('../shared/protocol.js').TagManagerSnapshot,
+    message?: string,
+    userId?: string,
+    frontendSessionId?: string,
+  ): void => {
+    sendReply(
+      {
+        type: 'ltm:action_result',
+        requestId,
+        ok: true,
+        message,
+        snapshot,
+      },
+      userId,
+      frontendSessionId,
+    );
+  };
+
   const pushSnapshot = async (userId?: string): Promise<void> => {
     try {
       const snapshot = await store.getSnapshot(userId);
@@ -39,6 +60,23 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
         `Tag Manager snapshot refresh failed: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+  };
+
+  const scheduleRefresh = (
+    userId: string | undefined,
+    kind: 'characters' | 'chats' | 'all',
+  ): void => {
+    store.invalidateCache(userId, kind);
+    const key = userId ?? '__default__';
+    const existing = refreshTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      refreshTimers.delete(key);
+      void pushSnapshot(userId);
+    }, 500);
+    refreshTimers.set(key, timer);
   };
 
   disposers.push(
@@ -65,115 +103,57 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
               },
               userId,
             );
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: result.created
-                  ? `Created tag "${result.tag.name}".`
-                  : `Tag "${result.tag.name}" already exists.`,
-                snapshot: result.snapshot,
-              },
+            replyAction(
+              requestId,
+              result.snapshot,
+              result.created
+                ? `Created tag "${result.tag.name}".`
+                : `Tag "${result.tag.name}" already exists.`,
               userId,
               frontendSessionId,
             );
-            sendReply({ type: 'ltm:snapshot', snapshot: result.snapshot }, userId);
             break;
           }
           case 'ltm:update_tag': {
             const snapshot = await store.updateTag(payload.tagId, payload.patch, userId);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: 'Tag updated.',
-                snapshot,
-              },
-              userId,
-              frontendSessionId,
-            );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
+            replyAction(requestId, snapshot, 'Tag updated.', userId, frontendSessionId);
             break;
           }
           case 'ltm:delete_tag': {
             const snapshot = await store.deleteTag(payload.tagId, userId);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: 'Tag deleted.',
-                snapshot,
-              },
-              userId,
-              frontendSessionId,
-            );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
+            replyAction(requestId, snapshot, 'Tag deleted.', userId, frontendSessionId);
             break;
           }
           case 'ltm:delete_all_tags': {
             const snapshot = await store.deleteAllTags(userId);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: 'All tags deleted.',
-                snapshot,
-              },
-              userId,
-              frontendSessionId,
-            );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
+            replyAction(requestId, snapshot, 'All tags deleted.', userId, frontendSessionId);
             break;
           }
           case 'ltm:apply_layout': {
             const snapshot = await store.applyLayout(payload.layout, userId);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: 'Categories and tag order saved.',
-                snapshot,
-              },
+            replyAction(
+              requestId,
+              snapshot,
+              'Categories and tag order saved.',
               userId,
               frontendSessionId,
             );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
             break;
           }
           case 'ltm:restore_previous_layout': {
             const snapshot = await store.restorePreviousLayout(userId);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: 'Previous layout restored.',
-                snapshot,
-              },
+            replyAction(
+              requestId,
+              snapshot,
+              'Previous layout restored.',
               userId,
               frontendSessionId,
             );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
             break;
           }
           case 'ltm:set_item_tags': {
             const snapshot = await store.setItemTags(payload.target, payload.tagIds, userId);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                snapshot,
-              },
-              userId,
-              frontendSessionId,
-            );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
+            replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
             break;
           }
           case 'ltm:toggle_item_tag': {
@@ -183,17 +163,7 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
               payload.assigned,
               userId,
             );
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                snapshot,
-              },
-              userId,
-              frontendSessionId,
-            );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
+            replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
             break;
           }
           case 'ltm:bulk_update_tags': {
@@ -203,18 +173,13 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
               payload.action,
               userId,
             );
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: `Updated ${payload.targets.length} item(s).`,
-                snapshot,
-              },
+            replyAction(
+              requestId,
+              snapshot,
+              `Updated ${payload.targets.length} item(s).`,
               userId,
               frontendSessionId,
             );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
             break;
           }
           case 'ltm:merge_tags': {
@@ -223,18 +188,13 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
               payload.targetTagId,
               userId,
             );
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: `Merged ${payload.sourceTagIds.length} tag(s).`,
-                snapshot,
-              },
+            replyAction(
+              requestId,
+              snapshot,
+              `Merged ${payload.sourceTagIds.length} tag(s).`,
               userId,
               frontendSessionId,
             );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
             break;
           }
           case 'ltm:cleanup_tags': {
@@ -243,33 +203,18 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
             if (res.removedUnused > 0) parts.push(`${res.removedUnused} unused`);
             if (res.mergedDuplicates > 0) parts.push(`${res.mergedDuplicates} duplicate(s) merged`);
             if (res.prunedChats > 0) parts.push(`${res.prunedChats} orphaned chat(s) pruned`);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                message: parts.length > 0 ? `Cleanup: ${parts.join(', ')}.` : 'Nothing to clean up.',
-                snapshot: res.snapshot,
-              },
+            replyAction(
+              requestId,
+              res.snapshot,
+              parts.length > 0 ? `Cleanup: ${parts.join(', ')}.` : 'Nothing to clean up.',
               userId,
               frontendSessionId,
             );
-            sendReply({ type: 'ltm:snapshot', snapshot: res.snapshot }, userId);
             break;
           }
           case 'ltm:update_settings': {
             const snapshot = await store.updateSettings(payload.settings, userId);
-            sendReply(
-              {
-                type: 'ltm:action_result',
-                requestId,
-                ok: true,
-                snapshot,
-              },
-              userId,
-              frontendSessionId,
-            );
-            sendReply({ type: 'ltm:snapshot', snapshot }, userId);
+            replyAction(requestId, snapshot, undefined, userId, frontendSessionId);
             break;
           }
           case 'ltm:open_quick_tag': {
@@ -304,27 +249,26 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
 
   disposers.push(
     spindle.permissions.onChanged(() => {
-      store.invalidateCache(undefined, 'all');
-      void pushSnapshot();
+      scheduleRefresh(undefined, 'all');
     }),
   );
 
   disposers.push(
     spindle.on('CHARACTER_EDITED', (_payload, userId) => {
-      store.invalidateCache(userId, 'characters');
-      void pushSnapshot(userId);
+      if (store.isSelfCharacterEventSuppressed(userId)) {
+        return;
+      }
+      scheduleRefresh(userId, 'characters');
     }),
   );
   disposers.push(
     spindle.on('CHARACTER_DELETED', (_payload, userId) => {
-      store.invalidateCache(userId, 'characters');
-      void pushSnapshot(userId);
+      scheduleRefresh(userId, 'characters');
     }),
   );
   disposers.push(
     spindle.on('CHARACTER_DUPLICATED', (_payload, userId) => {
-      store.invalidateCache(userId, 'characters');
-      void pushSnapshot(userId);
+      scheduleRefresh(userId, 'characters');
     }),
   );
   disposers.push(
@@ -333,8 +277,7 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
         ? payload.changedFields
         : null;
       if (!changed || changed.includes('name')) {
-        store.invalidateCache(userId, 'chats');
-        void pushSnapshot(userId);
+        scheduleRefresh(userId, 'chats');
       }
     }),
   );
@@ -431,6 +374,10 @@ export function initTagManagerBackend(spindle: SpindleAPI): () => void {
   spindle.log.info('Tag Manager backend initialized.');
 
   return () => {
+    for (const timer of refreshTimers.values()) {
+      clearTimeout(timer);
+    }
+    refreshTimers.clear();
     for (const dispose of disposers) {
       try {
         dispose();
